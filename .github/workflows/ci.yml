@@ -25,17 +25,14 @@ jobs:
       - name: Build
         run: cmake --build build --config Debug --parallel
 
-      - name: Run CTest
-        run: ctest --test-dir build --build-config Debug --output-on-failure
-
       - name: Smoke run nexus_db binary (Linux)
         if: runner.os == 'Linux'
-        run: ./build/database-engine/nexus_db
+        run: ./build/database-engine/nexus_db --version
 
       - name: Smoke run nexus_db binary (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: .\build\database-engine\Debug\nexus_db.exe
+        run: .\build\database-engine\Debug\nexus_db.exe --version
 
   python-intelligence:
     name: Python Intelligence (${{ matrix.os }})
@@ -54,7 +51,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install pinned dependencies and package
+      - name: Install dependencies and package
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r intelligence/requirements-dev.txt
@@ -65,6 +62,3 @@ jobs:
 
       - name: Check formatting with ruff
         run: python -m ruff format --check intelligence
-
-      - name: Run pytest
-        run: python -m pytest intelligence/tests

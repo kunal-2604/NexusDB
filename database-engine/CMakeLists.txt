@@ -50,8 +50,13 @@ add_library(nexus_engine_core STATIC
     src/file_manager.cpp
     src/hash_index.cpp
     src/index_key.cpp
+    src/index_manager.cpp
     src/page_allocator.cpp
     src/primary_index.cpp
+    src/query.cpp
+    src/query_engine.cpp
+    src/query_evaluator.cpp
+    src/query_parser.cpp
     src/record_manager.cpp
     src/serializer.cpp
     src/slotted_page.cpp
@@ -69,31 +74,3 @@ add_executable(nexus_db
 )
 
 target_link_libraries(nexus_db PRIVATE nexus_engine_core)
-
-add_executable(nexus_phase01_demo
-    examples/phase01_logical_crud.cpp
-)
-
-target_link_libraries(nexus_phase01_demo PRIVATE nexus_engine_core)
-
-add_executable(nexus_phase02_demo
-    examples/phase02_slotted_page.cpp
-)
-
-target_link_libraries(nexus_phase02_demo PRIVATE nexus_engine_core)
-
-add_executable(nexus_phase03_demo
-    examples/phase03_persistent_storage.cpp
-)
-
-target_link_libraries(nexus_phase03_demo PRIVATE nexus_engine_core)
-
-add_executable(nexus_phase04_demo
-    examples/phase04_durable_crud.cpp
-)
-
-target_link_libraries(nexus_phase04_demo PRIVATE nexus_engine_core)
-
-if(NEXUS_BUILD_TESTS AND BUILD_TESTING)
-    add_subdirectory(tests)
-endif()

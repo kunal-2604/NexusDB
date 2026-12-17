@@ -1,94 +1,69 @@
 # NEXUS DB
 
-NEXUS DB is a single-node, document-oriented NoSQL database built from scratch with a **C++20 core storage/query engine** and a **Python intelligence service** (with a TypeScript/React dashboard and client SDKs in later milestones).
-
-- **Architecture Baseline:** [ARCHITECTURE.md](NEXUS_DB_Implementation_Plan/ARCHITECTURE.md)
-- **Implementation Roadmap:** [ROADMAP.md](NEXUS_DB_Implementation_Plan/ROADMAP.md)
-- **Version & Feature Policy:** [VERSION_AND_FEATURE_POLICY.md](docs/VERSION_AND_FEATURE_POLICY.md)
-- **Developer Setup Guide:** [DEVELOPMENT.md](docs/DEVELOPMENT.md)
+NEXUS DB is a single-node, document-oriented NoSQL database built from scratch in **C++20**, featuring a slotted-page disk storage engine, buffer pool, primary & secondary indexes (hash and B+ tree), a JSON query language with rule-based planning and `EXPLAIN`, and a companion Python intelligence package.
 
 ## Repository Layout
 
 ```text
 NexusDB/
-├── CMakeLists.txt                   # Root C++20 build & CTest configuration
-├── .clang-format                    # C++ formatting rules
-├── .editorconfig                    # Cross-editor formatting defaults
-├── .gitignore                       # Build outputs, venvs, secrets, DB files
-├── .github/workflows/ci.yml         # CI workflow (C++20 + Python)
-├── database-engine/                 # C++20 database engine
+├── CMakeLists.txt             # Root C++20 build configuration
+├── cmake/                     # CMake toolchain helpers
+├── database-engine/           # C++20 storage, index, query engine, and CLI
 │   ├── CMakeLists.txt
-│   ├── include/nexus/
-│   ├── src/
-│   └── tests/
-├── intelligence/                    # Python 3.11+ intelligence package
+│   ├── include/nexus/         # Public engine headers
+│   └── src/                   # Engine implementation & nexus_db CLI/REPL
+├── intelligence/              # Python 3.11+ intelligence package
 │   ├── pyproject.toml
 │   ├── requirements-dev.txt
-│   ├── nexus_intelligence/
-│   └── tests/
-├── tests/                           # Cross-component integration tests (later phases)
-├── scripts/                         # Reproducible build & test helpers
-└── docs/                            # Policies, developer docs, milestone reports
+│   └── nexus_intelligence/
+└── scripts/                   # Build helper scripts (Windows & Linux)
 ```
 
-## Quick Start (Phase 00 Baseline)
+## Prerequisites
 
-### Prerequisites
 - **C++20 compiler** (MSVC 19.29+ / VS 2019 16.11+, GCC 11+, or Clang 14+)
 - **CMake >= 3.20** and Ninja (or Make / MSBuild)
-- **Python >= 3.11**
+- **Python >= 3.11** (for `nexus_intelligence`)
 
-### Build & Test on Windows (PowerShell)
+## Building
 
-If `cl.exe` and `cmake.exe` are not already on `PATH`, initialize the Visual Studio Build Tools environment first (for example `vcvars64.bat`), or use [scripts/build_and_test.ps1](scripts/build_and_test.ps1).
-
+### Windows (PowerShell)
 ```powershell
-# Clean C++20 build & test (using Ninja + MSVC)
-Remove-Item -Recurse -Force build -ErrorAction SilentlyContinue
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
-cmake --build build
-ctest --test-dir build --output-on-failure
-
-# Run sample engine binary
-.\build\database-engine\nexus_db.exe
-
-# Python environment & pytest
-python -m venv intelligence\.venv
-.\intelligence\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\intelligence\.venv\Scripts\python.exe -m pip install -r intelligence\requirements-dev.txt
-.\intelligence\.venv\Scripts\python.exe -m pip install --no-build-isolation --no-deps -e intelligence
-.\intelligence\.venv\Scripts\python.exe -m pytest intelligence\tests
-.\intelligence\.venv\Scripts\python.exe -m ruff check intelligence
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 ```
 
-### Build & Test on Linux / macOS
-
+### Linux / macOS
 ```bash
-rm -rf build
+./scripts/build.sh
+```
+
+Or manually with CMake:
+```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build -j
-ctest --test-dir build --output-on-failure
-
-./build/database-engine/nexus_db
-
-python3 -m venv intelligence/.venv
-intelligence/.venv/bin/python -m pip install --upgrade pip
-intelligence/.venv/bin/python -m pip install -r intelligence/requirements-dev.txt
-intelligence/.venv/bin/python -m pip install --no-build-isolation --no-deps -e intelligence
-intelligence/.venv/bin/python -m pytest intelligence/tests
-intelligence/.venv/bin/python -m ruff check intelligence
 ```
 
-Or run the helper scripts:
-- Windows: `powershell -ExecutionPolicy Bypass -File scripts/build_and_test.ps1`
-- Linux/macOS: `./scripts/build_and_test.sh`
+## Running `nexus_db`
 
-## Milestone Discipline
+### Interactive Shell (REPL)
+```powershell
+.\build\database-engine\nexus_db.exe --db .\data\mydb repl myapp
+```
 
-NEXUS DB is implemented sequentially from Phase 00 to Phase 12. Each phase is test-gated and verified with a completion report in `docs/milestones/`.
+Example commands inside the `nexus> ` prompt:
+```text
+create-collection users
+create-index users idx_city address.city hash
+create-index users idx_age age btree
+insert users {"_id":"u1","name":"Asha","age":28,"address":{"city":"Pune"}}
+insert users {"_id":"u2","name":"Rohan","age":35,"address":{"city":"Mumbai"}}
+query {"collection":"users","filter":{"address.city":"Pune","age":{"$gte":20}},"projection":{"name":1,"age":1},"sort":{"age":-1}}
+explain {"collection":"users","filter":{"age":{"$gte":20,"$lte":40}}}
+check-consistency users
+exit
+```
 
-- **Current Milestone:** Phase 04 — Durable Document CRUD (disk-backed collections, `catalog.nxcat` persistence, `Serializer`, `_id -> RID` map rebuild on reopen, and consistency checks; WAL crash recovery arrives in Phase 07).
-- **Logical Core API & Error Semantics:** [logical-database-core.md](docs/api/logical-database-core.md)
-- **Storage Format v1 Specification:** [v1.md](docs/storage-format/v1.md)
-- **Persistent Storage Engine Docs:** [persistent-storage-engine.md](docs/api/persistent-storage-engine.md)
-- **Durable Document CRUD Docs:** [durable-document-crud.md](docs/api/durable-document-crud.md)
+### One-Shot CLI
+```powershell
+.\build\database-engine\nexus_db.exe --help
+```

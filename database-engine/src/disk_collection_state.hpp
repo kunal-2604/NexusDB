@@ -1,13 +1,11 @@
 #pragma once
 
 #include "nexus/buffer_pool.hpp"
-#include "nexus/document_id.hpp"
 #include "nexus/file_manager.hpp"
+#include "nexus/index_manager.hpp"
 #include "nexus/page_allocator.hpp"
 #include "nexus/record_manager.hpp"
-#include "nexus/storage_types.hpp"
 
-#include <unordered_map>
 #include <utility>
 
 namespace nexus {
@@ -17,7 +15,7 @@ struct DiskCollectionState {
     BufferPool buffer_pool;
     PageAllocator allocator;
     RecordManager record_manager;
-    std::unordered_map<DocumentId, RecordId> id_to_rid;
+    IndexManager index_manager;
     bool open{true};
 
     DiskCollectionState(FileManager fm, BufferPool bp)

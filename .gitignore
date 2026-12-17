@@ -29,13 +29,20 @@ venv/
 .coverage
 htmlcov/
 
+# Local planning & documentation (untracked)
+NEXUS_DB_Implementation_Plan/
+docs/
+
 # Generated database / runtime files (never commit)
 *.nxdb
+*.nxcat
+*.nxcat.tmp
 *.wal
 *.idx
 *.db
 data/
 tmp/
+my_query_db/
 
 # Secrets & local environment
 .env

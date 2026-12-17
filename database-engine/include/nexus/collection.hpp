@@ -3,14 +3,17 @@
 #include "nexus/document.hpp"
 #include "nexus/document_id.hpp"
 #include "nexus/error.hpp"
+#include "nexus/index_manager.hpp"
 #include "nexus/storage_types.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -32,9 +35,26 @@ struct ConsistencyReport {
     }
 };
 
+struct IndexConsistencyReport {
+    std::size_t indexes_checked{0};
+    std::size_t records_scanned{0};
+    std::vector<std::string> issues;
+
+    [[nodiscard]] bool is_consistent() const noexcept {
+        return issues.empty();
+    }
+};
+
+struct CollectionStorageStats {
+    std::uint64_t page_reads{0};
+    std::uint64_t page_writes{0};
+    std::uint64_t cache_hits{0};
+    std::uint64_t cache_misses{0};
+};
+
 struct DiskCollectionState;
 
-/// Logical collection supporting both Phase 01 in-memory mode and Phase 04 persistent disk mode.
+/// Logical collection supporting Phase 01 in-memory mode, Phase 04 disk mode, and Phase 05 indexes.
 class Collection {
 public:
     static constexpr std::size_t kDefaultBufferPoolFrames = 64;
@@ -53,7 +73,8 @@ public:
 
     [[nodiscard]] static Result<std::unique_ptr<Collection>> open_persistent(
         std::uint64_t id, std::string name, const std::filesystem::path& file_path,
-        std::size_t buffer_pool_frames = kDefaultBufferPoolFrames);
+        std::size_t buffer_pool_frames = kDefaultBufferPoolFrames,
+        std::vector<IndexMetadata> initial_indexes = {});
 
     [[nodiscard]] bool is_persistent() const noexcept {
         return disk_ != nullptr;
@@ -83,21 +104,53 @@ public:
     [[nodiscard]] Status update_by_id(const DocumentId& id, const DocumentUpdate& update);
     [[nodiscard]] Status update_by_id(const DocumentId& id, const nlohmann::json& patch);
     [[nodiscard]] Status delete_by_id(const DocumentId& id);
+    [[nodiscard]] Result<std::vector<Document>> scan_all() const;
+
+    // Phase 05: Indexing operations
+    [[nodiscard]] Status create_index(std::string name, std::string field_path, IndexType type,
+                                      bool unique = false);
+    [[nodiscard]] Status drop_index(std::string_view name);
+    [[nodiscard]] std::vector<IndexMetadata> list_indexes() const;
+    [[nodiscard]] std::vector<IndexMetadata> secondary_indexes() const;
+    [[nodiscard]] Result<IndexStats> index_stats(std::string_view index_name) const;
+    [[nodiscard]] Result<std::vector<RecordId>> index_lookup_eq_rids(
+        std::string_view index_name, const nlohmann::json& value) const;
+    [[nodiscard]] Result<std::vector<RecordId>> index_range_rids(
+        std::string_view index_name, const std::optional<nlohmann::json>& min_val,
+        bool min_inclusive, const std::optional<nlohmann::json>& max_val,
+        bool max_inclusive) const;
+    [[nodiscard]] Result<std::vector<Document>> find_by_index_eq(
+        std::string_view index_name, const nlohmann::json& value) const;
+    [[nodiscard]] Result<std::vector<Document>> find_by_index_range(
+        std::string_view index_name, const std::optional<nlohmann::json>& min_val,
+        bool min_inclusive, const std::optional<nlohmann::json>& max_val,
+        bool max_inclusive) const;
+    [[nodiscard]] Result<Document> fetch_by_rid(const RecordId& rid) const;
+    [[nodiscard]] std::optional<CollectionStorageStats> storage_stats() const noexcept;
 
     [[nodiscard]] Status flush();
     [[nodiscard]] Status close();
     [[nodiscard]] Result<ConsistencyReport> check_consistency() const;
+    [[nodiscard]] Result<IndexConsistencyReport> check_index_consistency() const;
 
-    /// Diagnostic test hook: corrupts/removes an entry in the in-memory ID map to verify
-    /// `check_consistency()` detects map-vs-disk drift.
-    void debug_drop_id_map_entry(const DocumentId& id);
+    /// Internal hook used by CatalogManager to persist index metadata changes.
+    void set_metadata_change_hook(std::function<Status()> hook);
 
 private:
     friend class DocumentManager;
 
+    [[nodiscard]] IndexManager& active_indexes() noexcept;
+    [[nodiscard]] const IndexManager& active_indexes() const noexcept;
+    [[nodiscard]] Result<Document> fetch_by_rid_internal(const RecordId& rid) const;
+
     CollectionMetadata metadata_;
     std::unordered_map<DocumentId, Document> documents_;
+    std::unique_ptr<IndexManager> mem_indexes_;
+    std::unordered_map<std::uint64_t, DocumentId> mem_seq_to_id_;
+    std::unordered_map<DocumentId, RecordId> mem_id_to_rid_;
+    std::uint64_t next_mem_seq_{1};
     std::unique_ptr<DiskCollectionState> disk_;
+    std::function<Status()> on_metadata_changed_;
 };
 
 }  // namespace nexus

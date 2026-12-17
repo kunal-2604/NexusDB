@@ -2,6 +2,7 @@
 
 #include "nexus/catalog_manager.hpp"
 #include "nexus/error.hpp"
+#include "nexus/query.hpp"
 
 #include <cstddef>
 #include <filesystem>
@@ -75,6 +76,14 @@ public:
 
     [[nodiscard]] Status flush();
     [[nodiscard]] Status close();
+
+    // Phase 06: Query execution and explain
+    [[nodiscard]] Result<QueryResult> execute_query(const QueryRequest& request) const;
+    [[nodiscard]] Result<QueryResult> execute_query(std::string_view query_json,
+                                                    const QueryLimits& limits = {}) const;
+    [[nodiscard]] Result<ExplainPlan> explain_query(const QueryRequest& request) const;
+    [[nodiscard]] Result<ExplainPlan> explain_query(std::string_view query_json,
+                                                    const QueryLimits& limits = {}) const;
 
 private:
     Database(std::string name, CatalogManager catalog)

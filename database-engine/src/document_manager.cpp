@@ -2,14 +2,21 @@
 
 #include "disk_collection_state.hpp"
 #include "nexus/serializer.hpp"
-#include "nexus/slotted_page.hpp"
 
 namespace nexus {
 
 namespace {
 
-bool collection_contains_id(const Collection& collection, const DocumentId& id) {
-    return collection.contains(id);
+RecordId make_mem_rid(std::uint64_t seq) noexcept {
+    return RecordId{
+        1ULL + (seq >> 16U),
+        static_cast<SlotId>(seq & 0xFFFFU),
+        1U,
+    };
+}
+
+std::uint64_t mem_seq_from_rid(const RecordId& rid) noexcept {
+    return ((rid.page_id - 1ULL) << 16U) | static_cast<std::uint64_t>(rid.slot_id);
 }
 
 Status ensure_disk_open(const DiskCollectionState* disk) {
@@ -36,7 +43,7 @@ Result<DocumentId> DocumentManager::insert(Collection& collection, nlohmann::jso
 
     for (std::size_t attempt = 0; attempt < kMaxIdGenerationAttempts; ++attempt) {
         DocumentId candidate = DocumentId::generate();
-        if (!collection_contains_id(collection, candidate)) {
+        if (!collection.contains(candidate)) {
             auto doc = Document::create_with_id(std::move(candidate), std::move(body));
             if (!doc.ok()) {
                 return doc.error();
@@ -58,6 +65,24 @@ Result<DocumentId> DocumentManager::insert(Collection& collection, Document docu
                               "Document with the given '_id' already exists in collection",
                               id.value());
         }
+        const Status idx_valid = collection.mem_indexes_->validate_insert(document.json());
+        if (!idx_valid.ok()) {
+            return idx_valid.error();
+        }
+
+        const std::uint64_t seq = collection.next_mem_seq_++;
+        const RecordId mem_rid = make_mem_rid(seq);
+        const Status pk_st = collection.mem_indexes_->primary().insert_doc_id(id, mem_rid);
+        if (!pk_st.ok()) {
+            return pk_st.error();
+        }
+        const Status sec_st = collection.mem_indexes_->on_insert(document.json(), mem_rid);
+        if (!sec_st.ok()) {
+            (void)collection.mem_indexes_->primary().remove_doc_id(id);
+            return sec_st.error();
+        }
+        collection.mem_seq_to_id_.emplace(seq, id);
+        collection.mem_id_to_rid_.emplace(id, mem_rid);
         collection.documents_.emplace(id, std::move(document));
         return id;
     }
@@ -66,9 +91,14 @@ Result<DocumentId> DocumentManager::insert(Collection& collection, Document docu
     if (!open_st.ok()) {
         return open_st.error();
     }
-    if (collection.disk_->id_to_rid.contains(id)) {
+    if (collection.disk_->index_manager.primary().contains(id)) {
         return make_error(ErrorCode::DuplicateDocumentId,
                           "Document with the given '_id' already exists in collection", id.value());
+    }
+
+    const Status idx_valid = collection.disk_->index_manager.validate_insert(document.json());
+    if (!idx_valid.ok()) {
+        return idx_valid.error();
     }
 
     auto bytes_res = Serializer::serialize(document);
@@ -79,7 +109,20 @@ Result<DocumentId> DocumentManager::insert(Collection& collection, Document docu
     if (!rid_res.ok()) {
         return rid_res.error();
     }
-    collection.disk_->id_to_rid.emplace(id, rid_res.value());
+    const RecordId rid = rid_res.value();
+
+    const Status pk_st = collection.disk_->index_manager.primary().insert_doc_id(id, rid);
+    if (!pk_st.ok()) {
+        (void)collection.disk_->record_manager.delete_record(rid);
+        return pk_st.error();
+    }
+
+    const Status sec_st = collection.disk_->index_manager.on_insert(document.json(), rid);
+    if (!sec_st.ok()) {
+        (void)collection.disk_->index_manager.primary().remove_doc_id(id);
+        (void)collection.disk_->record_manager.delete_record(rid);
+        return sec_st.error();
+    }
     return id;
 }
 
@@ -97,12 +140,12 @@ Result<Document> DocumentManager::find_by_id(const Collection& collection, const
         return open_st.error();
     }
 
-    const auto it = collection.disk_->id_to_rid.find(id);
-    if (it == collection.disk_->id_to_rid.end()) {
+    const auto rid_opt = collection.disk_->index_manager.primary().find_rid(id);
+    if (!rid_opt.has_value()) {
         return make_error(ErrorCode::DocumentNotFound, "Document not found", id.value());
     }
 
-    auto raw_res = collection.disk_->record_manager.fetch_record(it->second);
+    auto raw_res = collection.disk_->record_manager.fetch_record(*rid_opt);
     if (!raw_res.ok()) {
         return raw_res.error();
     }
@@ -124,7 +167,19 @@ Status DocumentManager::update_by_id(Collection& collection, const DocumentId& i
         if (it == collection.documents_.end()) {
             return make_error(ErrorCode::DocumentNotFound, "Document not found", id.value());
         }
-        return it->second.apply_update(update);
+        Document updated = it->second;
+        const Status apply_st = updated.apply_update(update);
+        if (!apply_st.ok()) {
+            return apply_st.error();
+        }
+        const RecordId mem_rid = collection.mem_id_to_rid_.at(id);
+        const Status sec_st = collection.mem_indexes_->on_update(
+            it->second.json(), mem_rid, updated.json(), mem_rid);
+        if (!sec_st.ok()) {
+            return sec_st.error();
+        }
+        it->second = std::move(updated);
+        return Status::success();
     }
 
     const Status open_st = ensure_disk_open(collection.disk_.get());
@@ -132,11 +187,11 @@ Status DocumentManager::update_by_id(Collection& collection, const DocumentId& i
         return open_st.error();
     }
 
-    const auto it = collection.disk_->id_to_rid.find(id);
-    if (it == collection.disk_->id_to_rid.end()) {
+    const auto old_rid_opt = collection.disk_->index_manager.primary().find_rid(id);
+    if (!old_rid_opt.has_value()) {
         return make_error(ErrorCode::DocumentNotFound, "Document not found", id.value());
     }
-    const RecordId old_rid = it->second;
+    const RecordId old_rid = *old_rid_opt;
 
     auto raw_res = collection.disk_->record_manager.fetch_record(old_rid);
     if (!raw_res.ok()) {
@@ -151,10 +206,33 @@ Status DocumentManager::update_by_id(Collection& collection, const DocumentId& i
                           "Stored document _id disagrees with primary lookup map", id.value());
     }
 
+    const Document old_doc = doc_res.value();
     Document updated = std::move(doc_res.value());
     const Status apply_st = updated.apply_update(update);
     if (!apply_st.ok()) {
         return apply_st.error();
+    }
+
+    // Validate new secondary index keys before writing to disk.
+    for (const auto& meta : collection.disk_->index_manager.secondary_metadata()) {
+        auto key_opt = IndexKey::extract_from_document(updated.json(), meta.field_path);
+        if (!key_opt.has_value()) {
+            continue;
+        }
+        if (!key_opt->ok()) {
+            return key_opt->error();
+        }
+        if (meta.unique) {
+            auto idx_res = collection.disk_->index_manager.get_index(meta.name);
+            if (idx_res.ok()) {
+                for (const RecordId& found_rid : idx_res.value()->find_eq(key_opt->value())) {
+                    if (found_rid != old_rid) {
+                        return make_error(ErrorCode::DuplicateKey,
+                                          "Duplicate key in unique index", meta.name);
+                    }
+                }
+            }
+        }
     }
 
     auto new_bytes = Serializer::serialize(updated);
@@ -162,12 +240,18 @@ Status DocumentManager::update_by_id(Collection& collection, const DocumentId& i
         return new_bytes.error();
     }
 
-    auto new_rid = collection.disk_->record_manager.replace_record(old_rid, new_bytes.value());
-    if (!new_rid.ok()) {
-        return new_rid.error();
+    auto new_rid_res = collection.disk_->record_manager.replace_record(old_rid, new_bytes.value());
+    if (!new_rid_res.ok()) {
+        return new_rid_res.error();
     }
-    it->second = new_rid.value();
-    return Status::success();
+    const RecordId new_rid = new_rid_res.value();
+
+    const Status pk_st = collection.disk_->index_manager.primary().update_doc_id(id, new_rid);
+    if (!pk_st.ok()) {
+        return pk_st.error();
+    }
+    return collection.disk_->index_manager.on_update(old_doc.json(), old_rid, updated.json(),
+                                                     new_rid);
 }
 
 Status DocumentManager::update_by_id(Collection& collection, const DocumentId& id,
@@ -179,10 +263,18 @@ Status DocumentManager::update_by_id(Collection& collection, const DocumentId& i
 
 Status DocumentManager::delete_by_id(Collection& collection, const DocumentId& id) {
     if (collection.disk_ == nullptr) {
-        const auto erased = collection.documents_.erase(id);
-        if (erased == 0) {
+        const auto it = collection.documents_.find(id);
+        if (it == collection.documents_.end()) {
             return make_error(ErrorCode::DocumentNotFound, "Document not found", id.value());
         }
+        const auto rid_it = collection.mem_id_to_rid_.find(id);
+        if (rid_it != collection.mem_id_to_rid_.end()) {
+            collection.mem_indexes_->on_delete(it->second.json(), rid_it->second);
+            (void)collection.mem_indexes_->primary().remove_doc_id(id);
+            collection.mem_seq_to_id_.erase(mem_seq_from_rid(rid_it->second));
+            collection.mem_id_to_rid_.erase(rid_it);
+        }
+        collection.documents_.erase(it);
         return Status::success();
     }
 
@@ -191,15 +283,27 @@ Status DocumentManager::delete_by_id(Collection& collection, const DocumentId& i
         return open_st.error();
     }
 
-    const auto it = collection.disk_->id_to_rid.find(id);
-    if (it == collection.disk_->id_to_rid.end()) {
+    const auto rid_opt = collection.disk_->index_manager.primary().find_rid(id);
+    if (!rid_opt.has_value()) {
         return make_error(ErrorCode::DocumentNotFound, "Document not found", id.value());
     }
-    const Status del_st = collection.disk_->record_manager.delete_record(it->second);
+    const RecordId rid = *rid_opt;
+
+    auto raw_res = collection.disk_->record_manager.fetch_record(rid);
+    if (!raw_res.ok()) {
+        return raw_res.error();
+    }
+    auto doc_res = Serializer::deserialize(raw_res.value());
+    if (!doc_res.ok()) {
+        return doc_res.error();
+    }
+
+    const Status del_st = collection.disk_->record_manager.delete_record(rid);
     if (!del_st.ok()) {
         return del_st.error();
     }
-    collection.disk_->id_to_rid.erase(it);
+    (void)collection.disk_->index_manager.primary().remove_doc_id(id);
+    collection.disk_->index_manager.on_delete(doc_res.value().json(), rid);
     return Status::success();
 }
 

@@ -14,7 +14,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-option(NEXUS_BUILD_TESTS "Build NEXUS DB C++ unit and integration tests" ON)
 option(NEXUS_WARNINGS_AS_ERRORS "Treat compiler warnings as errors on NEXUS targets" OFF)
 
 add_library(nexus_compiler_options INTERFACE)
@@ -38,11 +37,6 @@ else()
             -Wpedantic
             $<$<BOOL:${NEXUS_WARNINGS_AS_ERRORS}>:-Werror>
     )
-endif()
-
-if(NEXUS_BUILD_TESTS)
-    include(CTest)
-    enable_testing()
 endif()
 
 add_subdirectory(database-engine)

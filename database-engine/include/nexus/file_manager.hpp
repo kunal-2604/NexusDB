@@ -73,17 +73,6 @@ public:
     /// Flushes OS buffers to durable storage.
     [[nodiscard]] Status sync();
 
-    /// Deterministic test hooks to simulate I/O failures cleanly.
-    void inject_next_read_failure() noexcept {
-        fail_next_read_ = true;
-    }
-    void inject_next_write_failure() noexcept {
-        fail_next_write_ = true;
-    }
-    void inject_next_sync_failure() noexcept {
-        fail_next_sync_ = true;
-    }
-
 private:
     FileManager() = default;
 
@@ -95,9 +84,6 @@ private:
     std::filesystem::path path_;
     FileHeader header_{};
     FileMetrics metrics_{};
-    bool fail_next_read_{false};
-    bool fail_next_write_{false};
-    bool fail_next_sync_{false};
 };
 
 }  // namespace nexus

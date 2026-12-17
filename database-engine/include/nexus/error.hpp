@@ -41,6 +41,9 @@ enum class ErrorCode {
     UnsupportedIndexKeyType,
     DuplicateKey,
     InvalidIndexDefinition,
+    InvalidQuery,
+    UnsupportedOperator,
+    QueryLimitExceeded,
     InternalError,
 };
 
@@ -110,6 +113,12 @@ enum class ErrorCode {
             return "DUPLICATE_KEY";
         case ErrorCode::InvalidIndexDefinition:
             return "INVALID_INDEX_DEFINITION";
+        case ErrorCode::InvalidQuery:
+            return "INVALID_QUERY";
+        case ErrorCode::UnsupportedOperator:
+            return "UNSUPPORTED_OPERATOR";
+        case ErrorCode::QueryLimitExceeded:
+            return "QUERY_LIMIT_EXCEEDED";
         case ErrorCode::InternalError:
             return "INTERNAL_ERROR";
     }

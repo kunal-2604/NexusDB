@@ -106,6 +106,47 @@ Result<std::vector<std::uint8_t>> read_entire_file(const std::filesystem::path& 
 
 }  // namespace
 
+CatalogManager::CatalogManager(CatalogManager&& other) noexcept
+    : persistent_(other.persistent_),
+      open_(other.open_),
+      directory_(std::move(other.directory_)),
+      database_name_(std::move(other.database_name_)),
+      buffer_pool_frames_(other.buffer_pool_frames_),
+      next_collection_id_(other.next_collection_id_),
+      collections_by_name_(std::move(other.collections_by_name_)),
+      names_by_id_(std::move(other.names_by_id_)),
+      relpaths_by_name_(std::move(other.relpaths_by_name_)) {
+    other.open_ = false;
+    rebind_hooks();
+}
+
+CatalogManager& CatalogManager::operator=(CatalogManager&& other) noexcept {
+    if (this != &other) {
+        persistent_ = other.persistent_;
+        open_ = other.open_;
+        directory_ = std::move(other.directory_);
+        database_name_ = std::move(other.database_name_);
+        buffer_pool_frames_ = other.buffer_pool_frames_;
+        next_collection_id_ = other.next_collection_id_;
+        collections_by_name_ = std::move(other.collections_by_name_);
+        names_by_id_ = std::move(other.names_by_id_);
+        relpaths_by_name_ = std::move(other.relpaths_by_name_);
+        other.open_ = false;
+        rebind_hooks();
+    }
+    return *this;
+}
+
+void CatalogManager::rebind_hooks() {
+    if (!persistent_) {
+        return;
+    }
+    for (auto& [name, col] : collections_by_name_) {
+        (void)name;
+        col->set_metadata_change_hook([this]() { return save_catalog_file(); });
+    }
+}
+
 Status validate_identifier(std::string_view name, std::string_view kind, ErrorCode error_code) {
     if (name.empty()) {
         return make_error(error_code, std::string(kind) + " name must not be empty");
@@ -286,8 +327,45 @@ Result<std::pair<CatalogManager, std::string>> CatalogManager::open_persistent(
                               col_name);
         }
 
-        auto col_res = Collection::open_persistent(col_id, col_name, directory / rel_path,
-                                                   buffer_pool_frames);
+        std::vector<IndexMetadata> initial_indexes;
+        if (entry.contains("indexes")) {
+            if (!entry["indexes"].is_array()) {
+                return make_error(ErrorCode::CorruptPage,
+                                  "Catalog collection 'indexes' must be an array", col_name);
+            }
+            for (const auto& idx_json : entry["indexes"]) {
+                if (!idx_json.is_object() || !idx_json.contains("name") ||
+                    !idx_json["name"].is_string() || !idx_json.contains("field_path") ||
+                    !idx_json["field_path"].is_string() || !idx_json.contains("type") ||
+                    !idx_json["type"].is_string()) {
+                    return make_error(ErrorCode::CorruptPage,
+                                      "Invalid index definition in catalog JSON", col_name);
+                }
+                const std::string type_str = idx_json["type"].get<std::string>();
+                IndexType idx_type = IndexType::Hash;
+                if (type_str == "hash") {
+                    idx_type = IndexType::Hash;
+                } else if (type_str == "btree") {
+                    idx_type = IndexType::BPlusTree;
+                } else {
+                    return make_error(ErrorCode::CorruptPage,
+                                      "Unsupported index type in catalog JSON", type_str);
+                }
+                const bool unique =
+                    idx_json.contains("unique") && idx_json["unique"].is_boolean()
+                        ? idx_json["unique"].get<bool>()
+                        : false;
+                initial_indexes.push_back(IndexMetadata{
+                    idx_json["name"].get<std::string>(),
+                    idx_json["field_path"].get<std::string>(),
+                    idx_type,
+                    unique,
+                });
+            }
+        }
+
+        auto col_res = Collection::open_persistent(
+            col_id, col_name, directory / rel_path, buffer_pool_frames, std::move(initial_indexes));
         if (!col_res.ok()) {
             return col_res.error();
         }
@@ -299,6 +377,7 @@ Result<std::pair<CatalogManager, std::string>> CatalogManager::open_persistent(
         }
     }
 
+    mgr.rebind_hooks();
     return std::make_pair(std::move(mgr), std::move(db_name));
 }
 
@@ -312,10 +391,20 @@ Status CatalogManager::save_catalog_file() const {
         const auto rel_it = relpaths_by_name_.find(name);
         const std::string rel =
             (rel_it != relpaths_by_name_.end()) ? rel_it->second : make_collection_relpath(col->id(), name);
+        nlohmann::json idx_arr = nlohmann::json::array();
+        for (const auto& idx_meta : col->secondary_indexes()) {
+            idx_arr.push_back({
+                {"name", idx_meta.name},
+                {"field_path", idx_meta.field_path},
+                {"type", std::string(to_string(idx_meta.type))},
+                {"unique", idx_meta.unique},
+            });
+        }
         cols_json.push_back({
             {"id", col->id()},
             {"name", name},
             {"file", rel},
+            {"indexes", std::move(idx_arr)},
         });
     }
 
@@ -391,6 +480,7 @@ Result<Collection*> CatalogManager::create_collection(std::string_view name) {
 
     ++next_collection_id_;
     Collection* raw_ptr = col_res.value().get();
+    raw_ptr->set_metadata_change_hook([this]() { return save_catalog_file(); });
     collections_by_name_.emplace(owned_name, std::move(col_res.value()));
     names_by_id_.emplace(id, owned_name);
     relpaths_by_name_.emplace(owned_name, rel);

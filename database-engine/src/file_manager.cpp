@@ -72,10 +72,7 @@ FileManager::FileManager(FileManager&& other) noexcept
     : file_(std::exchange(other.file_, nullptr)),
       path_(std::move(other.path_)),
       header_(other.header_),
-      metrics_(other.metrics_),
-      fail_next_read_(other.fail_next_read_),
-      fail_next_write_(other.fail_next_write_),
-      fail_next_sync_(other.fail_next_sync_) {}
+      metrics_(other.metrics_) {}
 
 FileManager& FileManager::operator=(FileManager&& other) noexcept {
     if (this != &other) {
@@ -86,9 +83,6 @@ FileManager& FileManager::operator=(FileManager&& other) noexcept {
         path_ = std::move(other.path_);
         header_ = other.header_;
         metrics_ = other.metrics_;
-        fail_next_read_ = other.fail_next_read_;
-        fail_next_write_ = other.fail_next_write_;
-        fail_next_sync_ = other.fail_next_sync_;
     }
     return *this;
 }
@@ -294,9 +288,6 @@ Status FileManager::sync() {
     if (!is_open()) {
         return make_error(ErrorCode::IoError, "Collection file is closed");
     }
-    if (std::exchange(fail_next_sync_, false)) {
-        return make_error(ErrorCode::IoError, "Injected sync I/O failure");
-    }
     if (!commit_file(file_)) {
         return make_error(ErrorCode::IoError, "Failed to sync file to disk", path_.string());
     }
@@ -305,9 +296,6 @@ Status FileManager::sync() {
 }
 
 Status FileManager::read_raw_page(PageId page_id, std::span<std::uint8_t, kPageSize> dst) {
-    if (std::exchange(fail_next_read_, false)) {
-        return make_error(ErrorCode::IoError, "Injected read I/O failure");
-    }
     if (page_id > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)()) /
                       kPageSize) {
         return make_error(ErrorCode::InvalidPageId, "Page offset overflows 64-bit signed offset");
@@ -329,9 +317,6 @@ Status FileManager::read_raw_page(PageId page_id, std::span<std::uint8_t, kPageS
 }
 
 Status FileManager::write_raw_page(PageId page_id, std::span<const std::uint8_t, kPageSize> src) {
-    if (std::exchange(fail_next_write_, false)) {
-        return make_error(ErrorCode::IoError, "Injected write I/O failure");
-    }
     if (page_id > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)()) /
                       kPageSize) {
         return make_error(ErrorCode::InvalidPageId, "Page offset overflows 64-bit signed offset");

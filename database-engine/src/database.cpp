@@ -1,5 +1,8 @@
 #include "nexus/database.hpp"
 
+#include "nexus/query_engine.hpp"
+#include "nexus/query_parser.hpp"
+
 namespace nexus {
 
 Database::~Database() {
@@ -73,6 +76,42 @@ Status Database::flush() {
 
 Status Database::close() {
     return catalog_.close();
+}
+
+Result<QueryResult> Database::execute_query(const QueryRequest& request) const {
+    auto col_res = collection(request.collection);
+    if (!col_res.ok()) {
+        return col_res.error();
+    }
+    return QueryEngine::execute(*col_res.value(), request);
+}
+
+Result<QueryResult> Database::execute_query(std::string_view query_json,
+                                            const QueryLimits& limits) const {
+    auto parsed = QueryParser::parse(query_json, limits);
+    if (!parsed.ok()) {
+        return parsed.error();
+    }
+    return execute_query(parsed.value());
+}
+
+Result<ExplainPlan> Database::explain_query(const QueryRequest& request) const {
+    QueryRequest explain_req = request;
+    explain_req.operation = QueryOperation::Explain;
+    auto res = execute_query(explain_req);
+    if (!res.ok()) {
+        return res.error();
+    }
+    return res.value().explain;
+}
+
+Result<ExplainPlan> Database::explain_query(std::string_view query_json,
+                                            const QueryLimits& limits) const {
+    auto parsed = QueryParser::parse(query_json, limits);
+    if (!parsed.ok()) {
+        return parsed.error();
+    }
+    return explain_query(parsed.value());
 }
 
 }  // namespace nexus

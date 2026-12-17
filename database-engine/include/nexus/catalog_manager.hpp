@@ -34,6 +34,11 @@ public:
     static constexpr std::size_t kCatalogHeaderSize = 20;
 
     CatalogManager() = default;
+    CatalogManager(const CatalogManager&) = delete;
+    CatalogManager& operator=(const CatalogManager&) = delete;
+    CatalogManager(CatalogManager&& other) noexcept;
+    CatalogManager& operator=(CatalogManager&& other) noexcept;
+    ~CatalogManager() = default;
 
     [[nodiscard]] static Status validate_collection_name(std::string_view name);
     [[nodiscard]] static bool is_safe_collection_relpath(const std::filesystem::path& relpath);
@@ -75,6 +80,7 @@ public:
 
 private:
     [[nodiscard]] Status save_catalog_file() const;
+    void rebind_hooks();
 
     bool persistent_{false};
     bool open_{true};
