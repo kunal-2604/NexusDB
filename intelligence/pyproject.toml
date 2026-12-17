@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=69.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nexus-intelligence"
+version = "0.1.0"
+description = "NEXUS DB Python intelligence service skeleton"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest==8.3.5",
+    "ruff==0.9.9",
+    "setuptools==75.8.2",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["nexus_intelligence*"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+addopts = "-ra -q"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
