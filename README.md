@@ -1,6 +1,6 @@
-# NEXUS DB
+# NexusDB
 
-NEXUS DB is a single-node, document-oriented NoSQL database built from scratch in **C++20**, featuring a slotted-page disk storage engine, buffer pool, primary & secondary indexes (hash and B+ tree), a JSON query language with rule-based planning and `EXPLAIN`, and a companion Python intelligence package.
+NexusDB is a single-node, document-oriented NoSQL database built from scratch in **C++20**, featuring a slotted-page disk storage engine, buffer pool, primary & secondary indexes (hash and B+ tree), a JSON query language with rule-based planning and `EXPLAIN`, and a companion Python intelligence package.
 
 ## Repository Layout
 

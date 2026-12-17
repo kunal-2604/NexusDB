@@ -4,6 +4,7 @@
 #include "nexus/document_id.hpp"
 #include "nexus/error.hpp"
 #include "nexus/index_manager.hpp"
+#include "nexus/schema.hpp"
 #include "nexus/storage_types.hpp"
 #include "nexus/transaction_manager.hpp"
 
@@ -53,6 +54,12 @@ struct CollectionStorageStats {
     std::uint64_t cache_misses{0};
 };
 
+struct PersistedSchemaConfig {
+    EnforcedSchema enforced;
+    SamplePolicy sample_policy{SamplePolicy::None};
+    std::uint64_t schema_version{0};
+};
+
 struct DiskCollectionState;
 
 /// Logical collection supporting Phase 01 in-memory mode, Phase 04 disk mode, and Phase 05 indexes.
@@ -75,7 +82,8 @@ public:
     [[nodiscard]] static Result<std::unique_ptr<Collection>> open_persistent(
         std::uint64_t id, std::string name, const std::filesystem::path& file_path,
         std::size_t buffer_pool_frames = kDefaultBufferPoolFrames,
-        std::vector<IndexMetadata> initial_indexes = {});
+        std::vector<IndexMetadata> initial_indexes = {},
+        std::optional<PersistedSchemaConfig> initial_schema = std::nullopt);
 
     [[nodiscard]] bool is_persistent() const noexcept {
         return disk_ != nullptr;
@@ -146,6 +154,33 @@ public:
     /// Rebuilds primary and secondary indexes by scanning live slotted pages on disk.
     [[nodiscard]] Status rebuild_indexes_from_disk();
 
+    // Phase 08: Schema Intelligence
+    [[nodiscard]] const ObservedSchema& observed_schema() const noexcept {
+        return schema_registry_.observed();
+    }
+    [[nodiscard]] const EnforcedSchema& enforced_schema() const noexcept {
+        return schema_registry_.enforced();
+    }
+    [[nodiscard]] ValidationMode validation_mode() const noexcept {
+        return schema_registry_.validation_mode();
+    }
+    [[nodiscard]] SamplePolicy schema_sample_policy() const noexcept {
+        return schema_registry_.sample_policy();
+    }
+    [[nodiscard]] const std::vector<DriftEvent>& drift_events() const noexcept {
+        return schema_registry_.drift_events();
+    }
+    [[nodiscard]] const std::optional<ValidationReport>& last_validation_report() const noexcept {
+        return last_validation_report_;
+    }
+    [[nodiscard]] Status set_enforced_schema(EnforcedSchema schema);
+    [[nodiscard]] Status set_validation_mode(ValidationMode mode);
+    [[nodiscard]] Status set_schema_sample_policy(SamplePolicy policy);
+    [[nodiscard]] Status recompute_observed_schema(std::size_t sample_limit = 0);
+    [[nodiscard]] ValidationReport validate_document(const nlohmann::json& doc) const {
+        return schema_registry_.validate_document(doc);
+    }
+
 private:
     friend class DocumentManager;
 
@@ -161,6 +196,8 @@ private:
     std::uint64_t next_mem_seq_{1};
     std::unique_ptr<DiskCollectionState> disk_;
     std::function<Status()> on_metadata_changed_;
+    SchemaRegistry schema_registry_;
+    std::optional<ValidationReport> last_validation_report_;
 };
 
 }  // namespace nexus

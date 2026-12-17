@@ -49,6 +49,8 @@ enum class ErrorCode {
     TransactionError,
     NoActiveTransaction,
     TransactionAlreadyActive,
+    SchemaValidationFailed,
+    InvalidSchemaRule,
     InternalError,
 };
 
@@ -134,6 +136,10 @@ enum class ErrorCode {
             return "NO_ACTIVE_TRANSACTION";
         case ErrorCode::TransactionAlreadyActive:
             return "TRANSACTION_ALREADY_ACTIVE";
+        case ErrorCode::SchemaValidationFailed:
+            return "SCHEMA_VALIDATION_FAILED";
+        case ErrorCode::InvalidSchemaRule:
+            return "INVALID_SCHEMA_RULE";
         case ErrorCode::InternalError:
             return "INTERNAL_ERROR";
     }

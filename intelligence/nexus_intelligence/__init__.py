@@ -1,4 +1,4 @@
-"""NEXUS DB Python intelligence package."""
+"""NexusDB Python intelligence package."""
 
 from __future__ import annotations
 

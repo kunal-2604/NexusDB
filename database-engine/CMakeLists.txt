@@ -59,6 +59,7 @@ add_library(nexus_engine_core STATIC
     src/query_parser.cpp
     src/record_manager.cpp
     src/recovery_manager.cpp
+    src/schema.cpp
     src/serializer.cpp
     src/slotted_page.cpp
     src/transaction_manager.cpp

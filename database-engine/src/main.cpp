@@ -35,6 +35,14 @@ void print_usage() {
         << "  nexus_db --db <dir> query <json_query>\n"
         << "  nexus_db --db <dir> explain <json_query>\n"
         << "  nexus_db --db <dir> check-consistency <col>\n"
+        << "  nexus_db --db <dir> inspect-schema <col> [--sample <n>]\n"
+        << "  nexus_db --db <dir> recompute-schema <col> [--sample <n>]\n"
+        << "  nexus_db --db <dir> set-schema-mode <col> <off|warn|reject>\n"
+        << "  nexus_db --db <dir> set-schema-policy <col> <none|redacted_preview>\n"
+        << "  nexus_db --db <dir> set-schema-rules <col> <json_rules>\n"
+        << "  nexus_db --db <dir> get-schema-rules <col>\n"
+        << "  nexus_db --db <dir> validate-doc <col> <json_doc>\n"
+        << "  nexus_db --db <dir> drift-events <col>\n"
         << "  nexus_db --db <dir> checkpoint\n"
         << "  nexus_db --db <dir> wal-status\n"
         << "  nexus_db --db <dir> repl [db_name]   (supports begin/commit/abort/checkpoint/wal-status)\n";
@@ -266,6 +274,11 @@ int execute_command(nexus::Database& db, const std::vector<std::string>& args) {
             return 1;
         }
         std::cout << ins.value().value() << '\n';
+        if (col_res.value()->last_validation_report().has_value() &&
+            !col_res.value()->last_validation_report()->valid) {
+            std::cout << "WARNING: " << col_res.value()->last_validation_report()->format_summary()
+                      << '\n';
+        }
         return 0;
     }
     if (cmd == "get" && args.size() >= 3) {
@@ -309,6 +322,11 @@ int execute_command(nexus::Database& db, const std::vector<std::string>& args) {
             return 1;
         }
         std::cout << "Updated '" << args[2] << "'\n";
+        if (col_res.value()->last_validation_report().has_value() &&
+            !col_res.value()->last_validation_report()->valid) {
+            std::cout << "WARNING: " << col_res.value()->last_validation_report()->format_summary()
+                      << '\n';
+        }
         return 0;
     }
     if (cmd == "delete" && args.size() >= 3) {
@@ -503,6 +521,132 @@ int execute_command(nexus::Database& db, const std::vector<std::string>& args) {
         }
         return (doc_chk.value().is_consistent() && idx_chk.value().is_consistent()) ? 0 : 1;
     }
+    if ((cmd == "inspect-schema" || cmd == "recompute-schema") && args.size() >= 2) {
+        auto col_res = db.collection(args[1]);
+        if (!col_res.ok()) {
+            std::cerr << col_res.error().format() << '\n';
+            return 1;
+        }
+        std::size_t sample_limit = 0;
+        if (args.size() >= 4 && args[2] == "--sample") {
+            try {
+                sample_limit = std::stoull(args[3]);
+            } catch (...) {
+                std::cerr << "Invalid --sample value: " << args[3] << '\n';
+                return 1;
+            }
+        }
+        if (cmd == "recompute-schema" || sample_limit > 0) {
+            const auto rec = col_res.value()->recompute_observed_schema(sample_limit);
+            if (!rec.ok()) {
+                std::cerr << rec.error().format() << '\n';
+                return 1;
+            }
+        }
+        std::cout << col_res.value()->observed_schema().to_json().dump(2) << '\n';
+        return 0;
+    }
+    if (cmd == "set-schema-mode" && args.size() >= 3) {
+        auto col_res = db.collection(args[1]);
+        if (!col_res.ok()) {
+            std::cerr << col_res.error().format() << '\n';
+            return 1;
+        }
+        auto mode_res = nexus::parse_validation_mode(args[2]);
+        if (!mode_res.ok()) {
+            std::cerr << mode_res.error().format() << '\n';
+            return 1;
+        }
+        const auto st = col_res.value()->set_validation_mode(mode_res.value());
+        if (!st.ok()) {
+            std::cerr << st.error().format() << '\n';
+            return 1;
+        }
+        std::cout << "Validation mode for '" << args[1] << "' set to '"
+                  << nexus::to_string(mode_res.value()) << "'\n";
+        return 0;
+    }
+    if (cmd == "set-schema-policy" && args.size() >= 3) {
+        auto col_res = db.collection(args[1]);
+        if (!col_res.ok()) {
+            std::cerr << col_res.error().format() << '\n';
+            return 1;
+        }
+        auto pol_res = nexus::parse_sample_policy(args[2]);
+        if (!pol_res.ok()) {
+            std::cerr << pol_res.error().format() << '\n';
+            return 1;
+        }
+        const auto st = col_res.value()->set_schema_sample_policy(pol_res.value());
+        if (!st.ok()) {
+            std::cerr << st.error().format() << '\n';
+            return 1;
+        }
+        std::cout << "Sample policy for '" << args[1] << "' set to '"
+                  << nexus::to_string(pol_res.value()) << "'\n";
+        return 0;
+    }
+    if (cmd == "set-schema-rules" && args.size() >= 3) {
+        auto col_res = db.collection(args[1]);
+        if (!col_res.ok()) {
+            std::cerr << col_res.error().format() << '\n';
+            return 1;
+        }
+        auto json_res = parse_json_arg(args[2]);
+        if (!json_res.ok()) {
+            std::cerr << json_res.error().format() << '\n';
+            return 1;
+        }
+        auto sch_res = nexus::EnforcedSchema::from_json(json_res.value());
+        if (!sch_res.ok()) {
+            std::cerr << sch_res.error().format() << '\n';
+            return 1;
+        }
+        const auto st = col_res.value()->set_enforced_schema(std::move(sch_res.value()));
+        if (!st.ok()) {
+            std::cerr << st.error().format() << '\n';
+            return 1;
+        }
+        std::cout << "Updated enforced schema for '" << args[1] << "'\n";
+        return 0;
+    }
+    if (cmd == "get-schema-rules" && args.size() >= 2) {
+        auto col_res = db.collection(args[1]);
+        if (!col_res.ok()) {
+            std::cerr << col_res.error().format() << '\n';
+            return 1;
+        }
+        std::cout << col_res.value()->enforced_schema().to_json().dump(2) << '\n';
+        return 0;
+    }
+    if (cmd == "validate-doc" && args.size() >= 3) {
+        auto col_res = db.collection(args[1]);
+        if (!col_res.ok()) {
+            std::cerr << col_res.error().format() << '\n';
+            return 1;
+        }
+        auto json_res = parse_json_arg(args[2]);
+        if (!json_res.ok()) {
+            std::cerr << json_res.error().format() << '\n';
+            return 1;
+        }
+        const auto report = col_res.value()->validate_document(json_res.value());
+        std::cout << report.to_json().dump(2) << '\n';
+        return report.valid ? 0 : 1;
+    }
+    if (cmd == "drift-events" && args.size() >= 2) {
+        auto col_res = db.collection(args[1]);
+        if (!col_res.ok()) {
+            std::cerr << col_res.error().format() << '\n';
+            return 1;
+        }
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& ev : col_res.value()->drift_events()) {
+            arr.push_back(ev.to_json());
+        }
+        std::cout << arr.dump(2) << '\n';
+        return 0;
+    }
 
     std::cerr << "Unknown or incomplete command '" << cmd << "'. Run 'help' for usage.\n";
     return 1;
@@ -546,7 +690,7 @@ int main(int argc, char** argv) {
             std::cerr << db_res.error().format() << '\n';
             return 1;
         }
-        std::cout << "Initialized NEXUS DB '" << db_name << "' at " << db_dir.string() << '\n';
+        std::cout << "Initialized NexusDB '" << db_name << "' at " << db_dir.string() << '\n';
         return db_res.value().close().ok() ? 0 : 1;
     }
 

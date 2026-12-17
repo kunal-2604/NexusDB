@@ -5,7 +5,7 @@ set(CMAKE_USER_MAKE_RULES_OVERRIDE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/msvc_overr
 project(
     nexus_db
     VERSION 0.1.0
-    DESCRIPTION "NEXUS DB — AI-native, document-oriented NoSQL database"
+    DESCRIPTION "NexusDB — AI-native, document-oriented NoSQL database"
     LANGUAGES CXX
 )
 

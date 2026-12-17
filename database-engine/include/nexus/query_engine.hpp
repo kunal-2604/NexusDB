@@ -20,7 +20,7 @@ struct QueryPlan {
     bool max_inclusive{true};
 };
 
-/// Deterministic rule-based query planner for NEXUS DB collections.
+/// Deterministic rule-based query planner for NexusDB collections.
 class QueryPlanner {
 public:
     [[nodiscard]] static QueryPlan plan(const Collection& collection, const QueryRequest& request);

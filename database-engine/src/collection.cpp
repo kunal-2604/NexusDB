@@ -61,7 +61,8 @@ Result<std::unique_ptr<Collection>> Collection::create_persistent(
 
 Result<std::unique_ptr<Collection>> Collection::open_persistent(
     std::uint64_t id, std::string name, const std::filesystem::path& file_path,
-    std::size_t buffer_pool_frames, std::vector<IndexMetadata> initial_indexes) {
+    std::size_t buffer_pool_frames, std::vector<IndexMetadata> initial_indexes,
+    std::optional<PersistedSchemaConfig> initial_schema) {
     auto fm_res = FileManager::open(file_path);
     if (!fm_res.ok()) {
         return fm_res.error();
@@ -92,9 +93,20 @@ Result<std::unique_ptr<Collection>> Collection::open_persistent(
         }
     }
 
+    if (initial_schema.has_value()) {
+        col->schema_registry_.set_sample_policy(initial_schema->sample_policy);
+        const Status sch_st = col->schema_registry_.set_enforced_schema(initial_schema->enforced);
+        if (!sch_st.ok()) {
+            return sch_st.error();
+        }
+    }
+
     const Status rebuild_st = col->rebuild_indexes_from_disk();
     if (!rebuild_st.ok()) {
         return rebuild_st.error();
+    }
+    if (initial_schema.has_value()) {
+        col->schema_registry_.restore_schema_version(initial_schema->schema_version);
     }
 
     return col;
@@ -106,6 +118,7 @@ Status Collection::rebuild_indexes_from_disk() {
     }
 
     disk_->index_manager.clear_all_entries();
+    std::vector<nlohmann::json> scanned_docs;
     const std::uint64_t total_pages = disk_->file_manager.page_count();
     for (PageId pid = 1; pid < total_pages; ++pid) {
         auto pinned_res = disk_->buffer_pool.fetch_pinned(pid);
@@ -148,8 +161,10 @@ Status Collection::rebuild_indexes_from_disk() {
             if (!sec_st.ok()) {
                 return sec_st.error();
             }
+            scanned_docs.push_back(doc_res.value().json());
         }
     }
+    schema_registry_.recompute(scanned_docs, 0, true);
     return Status::success();
 }
 
@@ -801,6 +816,59 @@ Status Collection::rollback_pages_and_reload(const std::vector<TxnUndoPage>& und
     }
     disk_->record_manager.reset_scan_hints();
     return rebuild_indexes_from_disk();
+}
+
+Status Collection::set_enforced_schema(EnforcedSchema schema) {
+    const Status st = schema_registry_.set_enforced_schema(std::move(schema));
+    if (!st.ok()) {
+        return st;
+    }
+    if (on_metadata_changed_) {
+        return on_metadata_changed_();
+    }
+    return Status::success();
+}
+
+Status Collection::set_validation_mode(ValidationMode mode) {
+    const Status st = schema_registry_.set_validation_mode(mode);
+    if (!st.ok()) {
+        return st;
+    }
+    if (on_metadata_changed_) {
+        return on_metadata_changed_();
+    }
+    return Status::success();
+}
+
+Status Collection::set_schema_sample_policy(SamplePolicy policy) {
+    schema_registry_.set_sample_policy(policy);
+    if (policy == SamplePolicy::RedactedPreview) {
+        const Status rec = recompute_observed_schema(0);
+        if (!rec.ok()) {
+            return rec;
+        }
+    }
+    if (on_metadata_changed_) {
+        return on_metadata_changed_();
+    }
+    return Status::success();
+}
+
+Status Collection::recompute_observed_schema(std::size_t sample_limit) {
+    auto docs_res = scan_all();
+    if (!docs_res.ok()) {
+        return docs_res.error();
+    }
+    std::vector<nlohmann::json> raw;
+    raw.reserve(docs_res.value().size());
+    for (const auto& doc : docs_res.value()) {
+        raw.push_back(doc.json());
+    }
+    schema_registry_.recompute(raw, sample_limit, sample_limit == 0);
+    if (on_metadata_changed_) {
+        return on_metadata_changed_();
+    }
+    return Status::success();
 }
 
 }  // namespace nexus

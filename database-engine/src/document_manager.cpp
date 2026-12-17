@@ -146,6 +146,11 @@ Result<DocumentId> DocumentManager::insert(Collection& collection, Document docu
         if (!idx_valid.ok()) {
             return idx_valid.error();
         }
+        auto val_res = collection.schema_registry_.check_write(document.json());
+        if (!val_res.ok()) {
+            return val_res.error();
+        }
+        collection.last_validation_report_ = val_res.value();
 
         const std::uint64_t seq = collection.next_mem_seq_++;
         const RecordId mem_rid = make_mem_rid(seq);
@@ -160,6 +165,7 @@ Result<DocumentId> DocumentManager::insert(Collection& collection, Document docu
         }
         collection.mem_seq_to_id_.emplace(seq, id);
         collection.mem_id_to_rid_.emplace(id, mem_rid);
+        collection.schema_registry_.observe_insert(document.json());
         collection.documents_.emplace(id, std::move(document));
         return id;
     }
@@ -177,6 +183,11 @@ Result<DocumentId> DocumentManager::insert(Collection& collection, Document docu
     if (!idx_valid.ok()) {
         return idx_valid.error();
     }
+    auto val_res = collection.schema_registry_.check_write(document.json());
+    if (!val_res.ok()) {
+        return val_res.error();
+    }
+    collection.last_validation_report_ = val_res.value();
 
     auto bytes_res = Serializer::serialize(document);
     if (!bytes_res.ok()) {
@@ -212,6 +223,7 @@ Result<DocumentId> DocumentManager::insert(Collection& collection, Document docu
     if (!cm.ok()) {
         return cm.error();
     }
+    collection.schema_registry_.observe_insert(document.json());
     return id;
 }
 
@@ -261,12 +273,19 @@ Status DocumentManager::update_by_id(Collection& collection, const DocumentId& i
         if (!apply_st.ok()) {
             return apply_st.error();
         }
+        auto val_res = collection.schema_registry_.check_write(updated.json());
+        if (!val_res.ok()) {
+            return val_res.error();
+        }
+        collection.last_validation_report_ = val_res.value();
+
         const RecordId mem_rid = collection.mem_id_to_rid_.at(id);
         const Status sec_st = collection.mem_indexes_->on_update(
             it->second.json(), mem_rid, updated.json(), mem_rid);
         if (!sec_st.ok()) {
             return sec_st.error();
         }
+        collection.schema_registry_.observe_update(it->second.json(), updated.json());
         it->second = std::move(updated);
         return Status::success();
     }
@@ -324,6 +343,12 @@ Status DocumentManager::update_by_id(Collection& collection, const DocumentId& i
         }
     }
 
+    auto val_res = collection.schema_registry_.check_write(updated.json());
+    if (!val_res.ok()) {
+        return val_res.error();
+    }
+    collection.last_validation_report_ = val_res.value();
+
     auto new_bytes = Serializer::serialize(updated);
     if (!new_bytes.ok()) {
         return new_bytes.error();
@@ -350,7 +375,12 @@ Status DocumentManager::update_by_id(Collection& collection, const DocumentId& i
     if (!idx_st.ok()) {
         return idx_st.error();
     }
-    return txn_scope.commit();
+    const Status cm = txn_scope.commit();
+    if (!cm.ok()) {
+        return cm.error();
+    }
+    collection.schema_registry_.observe_update(old_doc.json(), updated.json());
+    return Status::success();
 }
 
 Status DocumentManager::update_by_id(Collection& collection, const DocumentId& id,
@@ -373,7 +403,10 @@ Status DocumentManager::delete_by_id(Collection& collection, const DocumentId& i
             collection.mem_seq_to_id_.erase(mem_seq_from_rid(rid_it->second));
             collection.mem_id_to_rid_.erase(rid_it);
         }
+        const nlohmann::json deleted_json = it->second.json();
         collection.documents_.erase(it);
+        collection.last_validation_report_.reset();
+        collection.schema_registry_.observe_delete(deleted_json);
         return Status::success();
     }
 
@@ -409,7 +442,13 @@ Status DocumentManager::delete_by_id(Collection& collection, const DocumentId& i
     }
     (void)collection.disk_->index_manager.primary().remove_doc_id(id);
     collection.disk_->index_manager.on_delete(doc_res.value().json(), rid);
-    return txn_scope.commit();
+    const Status cm = txn_scope.commit();
+    if (!cm.ok()) {
+        return cm.error();
+    }
+    collection.last_validation_report_.reset();
+    collection.schema_registry_.observe_delete(doc_res.value().json());
+    return Status::success();
 }
 
 }  // namespace nexus

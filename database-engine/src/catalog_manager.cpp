@@ -327,6 +327,7 @@ Result<std::pair<CatalogManager, std::string>> CatalogManager::open_persistent(
         std::string rel_str;
         std::filesystem::path rel_path;
         std::vector<IndexMetadata> initial_indexes;
+        std::optional<PersistedSchemaConfig> initial_schema;
     };
     std::vector<ParsedCollectionSpec> specs;
     std::unordered_map<std::uint64_t, std::filesystem::path> collection_paths;
@@ -393,6 +394,34 @@ Result<std::pair<CatalogManager, std::string>> CatalogManager::open_persistent(
             }
         }
 
+        std::optional<PersistedSchemaConfig> initial_schema;
+        if (entry.contains("schema")) {
+            const auto& sch = entry["schema"];
+            if (!sch.is_object()) {
+                return make_error(ErrorCode::CorruptPage,
+                                  "Catalog collection 'schema' must be an object", col_name);
+            }
+            PersistedSchemaConfig cfg;
+            if (sch.contains("schema_version") && sch["schema_version"].is_number_unsigned()) {
+                cfg.schema_version = sch["schema_version"].get<std::uint64_t>();
+            }
+            if (sch.contains("sample_policy") && sch["sample_policy"].is_string()) {
+                auto pol_res = parse_sample_policy(sch["sample_policy"].get<std::string>());
+                if (!pol_res.ok()) {
+                    return pol_res.error();
+                }
+                cfg.sample_policy = pol_res.value();
+            }
+            if (sch.contains("enforced")) {
+                auto enf_res = EnforcedSchema::from_json(sch["enforced"]);
+                if (!enf_res.ok()) {
+                    return enf_res.error();
+                }
+                cfg.enforced = std::move(enf_res.value());
+            }
+            initial_schema = std::move(cfg);
+        }
+
         seen_names.emplace(col_name, true);
         collection_paths.emplace(col_id, directory / rel_path);
         specs.push_back(ParsedCollectionSpec{
@@ -401,6 +430,7 @@ Result<std::pair<CatalogManager, std::string>> CatalogManager::open_persistent(
             rel_str,
             rel_path,
             std::move(initial_indexes),
+            std::move(initial_schema),
         });
     }
 
@@ -424,9 +454,9 @@ Result<std::pair<CatalogManager, std::string>> CatalogManager::open_persistent(
     mgr.wal_runtime_->enabled = true;
 
     for (auto& spec : specs) {
-        auto col_res = Collection::open_persistent(spec.id, spec.name, directory / spec.rel_path,
-                                                   buffer_pool_frames,
-                                                   std::move(spec.initial_indexes));
+        auto col_res = Collection::open_persistent(
+            spec.id, spec.name, directory / spec.rel_path, buffer_pool_frames,
+            std::move(spec.initial_indexes), std::move(spec.initial_schema));
         if (!col_res.ok()) {
             return col_res.error();
         }
@@ -467,6 +497,12 @@ Status CatalogManager::save_catalog_file() const {
             {"name", name},
             {"file", rel},
             {"indexes", std::move(idx_arr)},
+            {"schema",
+             {
+                 {"schema_version", col->observed_schema().schema_version},
+                 {"sample_policy", std::string(to_string(col->schema_sample_policy()))},
+                 {"enforced", col->enforced_schema().to_json()},
+             }},
         });
     }
 
