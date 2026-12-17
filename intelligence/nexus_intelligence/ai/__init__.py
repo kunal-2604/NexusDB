@@ -15,17 +15,18 @@ from nexus_intelligence.ai.models import (
     UserPermissions,
 )
 from nexus_intelligence.ai.providers import (
+    GROQ_FREE_OPEN_SOURCE_MODELS,
+    GroqProvider,
     LLMProvider,
     LLMResponse,
-    MockLLMProvider,
-    OllamaProvider,
-    OpenAICompatibleProvider,
     ProviderError,
+    load_dotenv_into_env,
 )
 from nexus_intelligence.ai.service import AiIntelligenceService
 from nexus_intelligence.ai.validator import ProposalValidationError, QueryProposalValidator
 
 __all__ = [
+    "GROQ_FREE_OPEN_SOURCE_MODELS",
     "PROMPT_VERSION",
     "READ_ONLY_OPERATIONS",
     "SUPPORTED_FILTER_OPERATORS",
@@ -33,11 +34,9 @@ __all__ = [
     "AiIntelligenceService",
     "AiQueryResult",
     "AiUsageMetrics",
+    "GroqProvider",
     "LLMProvider",
     "LLMResponse",
-    "MockLLMProvider",
-    "OllamaProvider",
-    "OpenAICompatibleProvider",
     "ProposalValidationError",
     "ProviderError",
     "ProviderMode",
@@ -48,4 +47,5 @@ __all__ = [
     "SchemaMappingProposal",
     "StructuredQueryProposal",
     "UserPermissions",
+    "load_dotenv_into_env",
 ]

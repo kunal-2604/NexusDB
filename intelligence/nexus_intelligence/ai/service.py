@@ -158,8 +158,8 @@ class AiIntelligenceService:
         """Translate natural language into a validated query, repair on error, and run safely."""
         if self._provider is None:
             raise ProviderError(
-                "No LLM provider configured; supply MockLLMProvider or OpenAICompatibleProvider, "
-                "or use run_direct_query() in no-provider mode"
+                "No LLM provider configured; supply GroqProvider, or use run_direct_query() "
+                "in no-provider mode"
             )
 
         perms = permissions or UserPermissions()

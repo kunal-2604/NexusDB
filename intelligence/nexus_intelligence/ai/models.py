@@ -17,8 +17,7 @@ class ProviderMode(StrEnum):
     """Configured AI provider modes."""
 
     NONE = "none"
-    MOCK = "mock"
-    OPENAI_COMPATIBLE = "openai"
+    GROQ = "groq"
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,7 +29,7 @@ class QuerySafetyLimits:
     max_filter_depth: int = 4
     max_filter_terms: int = 20
     max_repair_attempts: int = 2
-    timeout_seconds: float = 15.0
+    timeout_seconds: float = 30.0
 
 
 @dataclass(frozen=True, slots=True)
