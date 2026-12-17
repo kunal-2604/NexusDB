@@ -180,6 +180,10 @@ public:
     [[nodiscard]] ValidationReport validate_document(const nlohmann::json& doc) const {
         return schema_registry_.validate_document(doc);
     }
+    [[nodiscard]] SchemaPreviewResult preview_schema_candidates(
+        const std::vector<nlohmann::json>& candidates) const {
+        return schema_registry_.preview_candidates(candidates);
+    }
 
 private:
     friend class DocumentManager;

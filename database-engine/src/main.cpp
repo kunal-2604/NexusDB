@@ -4,6 +4,7 @@
 #include <nlohmann/json.hpp>
 
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -43,9 +44,11 @@ void print_usage() {
         << "  nexus_db --db <dir> get-schema-rules <col>\n"
         << "  nexus_db --db <dir> validate-doc <col> <json_doc>\n"
         << "  nexus_db --db <dir> drift-events <col>\n"
+        << "  nexus_db --db <dir> preview-ingest <col> <jsonl_path>\n"
+        << "  nexus_db --db <dir> batch-insert <col> <jsonl_path> [--idempotency <skip|fail>]\n"
         << "  nexus_db --db <dir> checkpoint\n"
         << "  nexus_db --db <dir> wal-status\n"
-        << "  nexus_db --db <dir> repl [db_name]   (supports begin/commit/abort/checkpoint/wal-status)\n";
+        << "  nexus_db --db <dir> [--quiet] repl [db_name]\n";
 }
 
 std::vector<std::string> tokenize_repl_line(std::string_view line) {
@@ -647,6 +650,178 @@ int execute_command(nexus::Database& db, const std::vector<std::string>& args) {
         std::cout << arr.dump(2) << '\n';
         return 0;
     }
+    if (cmd == "preview-ingest" && args.size() >= 3) {
+        auto col_res = db.collection(args[1]);
+        if (!col_res.ok()) {
+            std::cerr << col_res.error().format() << '\n';
+            return 1;
+        }
+        std::ifstream in(args[2]);
+        if (!in.is_open()) {
+            std::cerr << "Failed to open preview JSONL file: " << args[2] << '\n';
+            return 1;
+        }
+        std::vector<nlohmann::json> candidates;
+        nlohmann::json parse_errors = nlohmann::json::array();
+        std::string raw_line;
+        std::size_t line_no = 0;
+        while (std::getline(in, raw_line)) {
+            ++line_no;
+            if (!raw_line.empty() && raw_line.back() == '\r') {
+                raw_line.pop_back();
+            }
+            if (raw_line.empty()) {
+                continue;
+            }
+            nlohmann::json doc = nlohmann::json::parse(raw_line.begin(), raw_line.end(), nullptr, false);
+            if (doc.is_discarded() || !doc.is_object()) {
+                if (parse_errors.size() < 25) {
+                    parse_errors.push_back({{"line", line_no}, {"error", "Invalid JSON object"}});
+                }
+                continue;
+            }
+            candidates.push_back(std::move(doc));
+        }
+        const auto preview = col_res.value()->preview_schema_candidates(candidates);
+        nlohmann::json out = preview.to_json();
+        out["parse_errors"] = std::move(parse_errors);
+        std::cout << out.dump() << '\n';
+        return 0;
+    }
+    if (cmd == "batch-insert" && args.size() >= 3) {
+        auto col_res = db.collection(args[1]);
+        if (!col_res.ok()) {
+            std::cerr << col_res.error().format() << '\n';
+            return 1;
+        }
+        std::string idempotency = "skip";
+        for (std::size_t i = 3; i + 1 < args.size(); ++i) {
+            if (args[i] == "--idempotency") {
+                idempotency = args[i + 1];
+                ++i;
+            }
+        }
+        if (idempotency != "skip" && idempotency != "fail") {
+            std::cerr << "Invalid --idempotency mode: " << idempotency << '\n';
+            return 1;
+        }
+
+        std::ifstream in(args[2]);
+        if (!in.is_open()) {
+            std::cerr << "Failed to open batch JSONL file: " << args[2] << '\n';
+            return 1;
+        }
+
+        const bool started_txn = db.is_persistent() && !db.has_active_transaction();
+        nexus::TxnId txn_id = 0;
+        if (started_txn) {
+            auto tid_res = db.begin_transaction();
+            if (!tid_res.ok()) {
+                std::cerr << tid_res.error().format() << '\n';
+                return 1;
+            }
+            txn_id = tid_res.value();
+        }
+
+        std::size_t total = 0;
+        std::size_t inserted = 0;
+        std::size_t skipped_duplicates = 0;
+        std::size_t rejected_count = 0;
+        std::size_t warning_count = 0;
+        nlohmann::json rejected_arr = nlohmann::json::array();
+        nlohmann::json warning_arr = nlohmann::json::array();
+        static constexpr std::size_t kMaxDetailItems = 100;
+
+        std::string raw_line;
+        while (std::getline(in, raw_line)) {
+            if (!raw_line.empty() && raw_line.back() == '\r') {
+                raw_line.pop_back();
+            }
+            if (raw_line.empty()) {
+                continue;
+            }
+            const std::size_t batch_idx = total++;
+            nlohmann::json body = nlohmann::json::parse(raw_line.begin(), raw_line.end(), nullptr, false);
+            if (body.is_discarded() || !body.is_object()) {
+                ++rejected_count;
+                if (rejected_arr.size() < kMaxDetailItems) {
+                    rejected_arr.push_back({
+                        {"batch_index", batch_idx},
+                        {"id", nullptr},
+                        {"error_code", "INVALID_DOCUMENT"},
+                        {"message", "Line is not a valid JSON object"},
+                    });
+                }
+                continue;
+            }
+
+            std::string doc_id_str;
+            if (body.contains("_id") && body["_id"].is_string()) {
+                doc_id_str = body["_id"].get<std::string>();
+                if (idempotency == "skip") {
+                    auto id_res = nexus::DocumentId::from_string(doc_id_str);
+                    if (id_res.ok() && col_res.value()->contains(id_res.value())) {
+                        ++skipped_duplicates;
+                        continue;
+                    }
+                }
+            }
+
+            auto ins_res = col_res.value()->insert(std::move(body));
+            if (!ins_res.ok()) {
+                if (idempotency == "skip" &&
+                    ins_res.error().code == nexus::ErrorCode::DuplicateDocumentId) {
+                    ++skipped_duplicates;
+                    continue;
+                }
+                ++rejected_count;
+                if (rejected_arr.size() < kMaxDetailItems) {
+                    rejected_arr.push_back({
+                        {"batch_index", batch_idx},
+                        {"id", doc_id_str.empty() ? nlohmann::json(nullptr) : nlohmann::json(doc_id_str)},
+                        {"error_code", std::string(nexus::to_string(ins_res.error().code))},
+                        {"message", ins_res.error().message},
+                        {"detail", ins_res.error().detail},
+                    });
+                }
+                continue;
+            }
+
+            ++inserted;
+            const auto& rep_opt = col_res.value()->last_validation_report();
+            if (rep_opt.has_value() && !rep_opt->valid) {
+                ++warning_count;
+                if (warning_arr.size() < kMaxDetailItems) {
+                    warning_arr.push_back({
+                        {"batch_index", batch_idx},
+                        {"id", ins_res.value().value()},
+                        {"issues", rep_opt->format_summary()},
+                    });
+                }
+            }
+        }
+
+        if (started_txn) {
+            const auto cm = db.commit_transaction(txn_id);
+            if (!cm.ok()) {
+                std::cerr << cm.error().format() << '\n';
+                return 1;
+            }
+        }
+
+        nlohmann::json result = {
+            {"total", total},
+            {"inserted", inserted},
+            {"skipped_duplicates", skipped_duplicates},
+            {"rejected_count", rejected_count},
+            {"warning_count", warning_count},
+            {"rejected", std::move(rejected_arr)},
+            {"warnings", std::move(warning_arr)},
+            {"schema_version", col_res.value()->observed_schema().schema_version},
+        };
+        std::cout << result.dump() << '\n';
+        return 0;
+    }
 
     std::cerr << "Unknown or incomplete command '" << cmd << "'. Run 'help' for usage.\n";
     return 1;
@@ -665,11 +840,14 @@ int main(int argc, char** argv) {
     }
 
     std::filesystem::path db_dir;
+    bool quiet_mode = false;
     std::vector<std::string> cmd_args;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--db" && i + 1 < argc) {
             db_dir = argv[++i];
+        } else if (arg == "--quiet") {
+            quiet_mode = true;
         } else if (arg == "--help" || arg == "-h") {
             print_usage();
             return 0;
@@ -702,11 +880,19 @@ int main(int argc, char** argv) {
             return 1;
         }
         nexus::Database db = std::move(db_res.value());
-        std::cout << nexus::format_version_banner() << " [db=" << db.name() << "]\n"
-                  << "Type 'help' for commands, 'exit' to flush and quit.\n";
+        if (!quiet_mode) {
+            std::cout << nexus::format_version_banner() << " [db=" << db.name() << "]\n"
+                      << "Type 'help' for commands, 'exit' to flush and quit.\n";
+        }
 
         std::string line;
-        while (std::cout << "nexus> " && std::getline(std::cin, line)) {
+        while (true) {
+            if (!quiet_mode) {
+                std::cout << "nexus> " << std::flush;
+            }
+            if (!std::getline(std::cin, line)) {
+                break;
+            }
             const auto tokens = tokenize_repl_line(line);
             if (tokens.empty()) {
                 continue;
@@ -714,7 +900,12 @@ int main(int argc, char** argv) {
             if (tokens[0] == "exit" || tokens[0] == "quit") {
                 break;
             }
-            (void)execute_command(db, tokens);
+            const int rc = execute_command(db, tokens);
+            if (quiet_mode && rc != 0) {
+                std::cout << "{\"ok\":false,\"exit_code\":" << rc << "}\n";
+            }
+            std::cout << std::flush;
+            std::cerr << std::flush;
         }
         const auto cl = db.close();
         if (!cl.ok()) {

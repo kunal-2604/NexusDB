@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <ctime>
+#include <functional>
 #include <iomanip>
 #include <set>
 #include <sstream>
@@ -494,6 +495,29 @@ std::string ValidationReport::format_summary() const {
     return out.str();
 }
 
+nlohmann::json SchemaPreviewResult::to_json() const {
+    nlohmann::json drift_arr = nlohmann::json::array();
+    for (const auto& ev : predicted_drift) {
+        drift_arr.push_back(ev.to_json());
+    }
+    nlohmann::json err_arr = nlohmann::json::array();
+    for (const auto& iss : sample_errors) {
+        err_arr.push_back(iss.to_json());
+    }
+    return {
+        {"sample_count", sample_count},
+        {"proposed_schema", proposed_schema.to_json()},
+        {"predicted_drift", std::move(drift_arr)},
+        {"validation",
+         {
+             {"mode", std::string(to_string(validation_mode))},
+             {"valid_count", valid_count},
+             {"invalid_count", invalid_count},
+             {"sample_errors", std::move(err_arr)},
+         }},
+    };
+}
+
 SchemaValueType SchemaRegistry::classify_json_value(const nlohmann::json& val) noexcept {
     if (val.is_null()) {
         return SchemaValueType::Null;
@@ -760,120 +784,173 @@ void SchemaRegistry::record_drift(DriftCategory cat, std::string path, std::stri
     });
 }
 
-void SchemaRegistry::compare_and_emit_drift(const ObservedSchema& before,
-                                            const ObservedSchema& after, std::string_view ts) {
-    bool bumped = false;
+namespace {
 
-    for (const auto& [path, new_obs] : after.fields) {
-        const auto old_it = before.fields.find(path);
-        if (old_it == before.fields.end()) {
-            std::string types_str;
-            for (const auto& [t, cnt] : new_obs.type_counts) {
-                (void)cnt;
-                if (!types_str.empty()) {
-                    types_str += "|";
-                }
-                types_str += to_string(t);
+struct CompactFieldShape {
+    std::uint16_t type_mask{0};
+    std::uint16_t array_elem_mask{0};
+    bool nullable_or_optional{false};
+    bool hetero_array{false};
+};
+
+using CompactShapeSnapshot = std::map<std::string, CompactFieldShape>;
+
+CompactShapeSnapshot capture_shape(const ObservedSchema& obs_schema) {
+    CompactShapeSnapshot snap;
+    for (const auto& [path, obs] : obs_schema.fields) {
+        CompactFieldShape fs;
+        for (const auto& [t, cnt] : obs.type_counts) {
+            if (cnt > 0) {
+                fs.type_mask |= static_cast<std::uint16_t>(1U << static_cast<unsigned>(t));
             }
-            record_drift(DriftCategory::NewField, path,
-                         "Observed new field with type(s): " + types_str, ts, bumped);
-            // If this new field lives under an existing Object parent, mark nested structure change.
+        }
+        for (const auto& [et, cnt] : obs.array_element_type_counts) {
+            if (cnt > 0) {
+                fs.array_elem_mask |= static_cast<std::uint16_t>(1U << static_cast<unsigned>(et));
+            }
+        }
+        fs.nullable_or_optional =
+            (obs.null_count > 0) || (obs_schema.document_count > obs.presence_count);
+        fs.hetero_array = (obs.heterogeneous_array_count > 0);
+        snap.emplace(path, fs);
+    }
+    return snap;
+}
+
+std::string format_type_mask(std::uint16_t mask) {
+    std::string out;
+    for (int i = 0; i <= static_cast<int>(SchemaValueType::Object); ++i) {
+        if ((mask & (1U << i)) != 0U) {
+            if (!out.empty()) {
+                out += "|";
+            }
+            out += to_string(static_cast<SchemaValueType>(i));
+        }
+    }
+    return out;
+}
+
+void emit_shape_drift(const CompactShapeSnapshot& before, const ObservedSchema& after,
+                      std::string_view ts,
+                      const std::function<void(DriftCategory, std::string, std::string)>& emit) {
+    for (const auto& [path, new_obs] : after.fields) {
+        std::uint16_t new_type_mask = 0;
+        for (const auto& [t, cnt] : new_obs.type_counts) {
+            if (cnt > 0) {
+                new_type_mask |= static_cast<std::uint16_t>(1U << static_cast<unsigned>(t));
+            }
+        }
+        std::uint16_t new_arr_mask = 0;
+        for (const auto& [et, cnt] : new_obs.array_element_type_counts) {
+            if (cnt > 0) {
+                new_arr_mask |= static_cast<std::uint16_t>(1U << static_cast<unsigned>(et));
+            }
+        }
+        const bool new_nullable =
+            (new_obs.null_count > 0) || (after.document_count > new_obs.presence_count);
+        const bool new_hetero = (new_obs.heterogeneous_array_count > 0);
+
+        const auto old_it = before.find(path);
+        if (old_it == before.end()) {
+            emit(DriftCategory::NewField, path,
+                 "Observed new field with type(s): " + format_type_mask(new_type_mask));
             const std::size_t dot = path.rfind('.');
             if (dot != std::string::npos) {
                 const std::string parent = path.substr(0, dot);
-                if (before.fields.contains(parent)) {
-                    record_drift(DriftCategory::NestedStructureChange, parent,
-                                 "Added nested child field '" + path + "'", ts, bumped);
+                if (before.contains(parent)) {
+                    emit(DriftCategory::NestedStructureChange, parent,
+                         "Added nested child field '" + path + "'");
                 }
             }
             continue;
         }
 
-        const FieldObservation& old_obs = old_it->second;
-        if (old_obs.type_counts.size() != new_obs.type_counts.size() ||
-            !std::equal(old_obs.type_counts.begin(), old_obs.type_counts.end(),
-                        new_obs.type_counts.begin(),
-                        [](const auto& a, const auto& b) { return a.first == b.first; })) {
-            const bool old_had_obj = old_obs.type_counts.contains(SchemaValueType::Object);
-            const bool new_has_obj = new_obs.type_counts.contains(SchemaValueType::Object);
-            if (old_had_obj != new_has_obj) {
-                record_drift(DriftCategory::NestedStructureChange, path,
-                             "Field nested object structure changed", ts, bumped);
+        const CompactFieldShape& old_fs = old_it->second;
+        if (old_fs.type_mask != new_type_mask) {
+            const std::uint16_t obj_bit =
+                static_cast<std::uint16_t>(1U << static_cast<unsigned>(SchemaValueType::Object));
+            if ((old_fs.type_mask & obj_bit) != (new_type_mask & obj_bit)) {
+                emit(DriftCategory::NestedStructureChange, path,
+                     "Field nested object structure changed");
             }
-            std::string new_types;
-            for (const auto& [t, cnt] : new_obs.type_counts) {
-                (void)cnt;
-                if (!new_types.empty()) {
-                    new_types += "|";
-                }
-                new_types += to_string(t);
-            }
-            record_drift(DriftCategory::TypeChange, path,
-                         "Observed types updated to: " + new_types, ts, bumped);
+            emit(DriftCategory::TypeChange, path,
+                 "Observed types updated to: " + format_type_mask(new_type_mask));
         }
 
-        if (old_obs.array_element_type_counts.size() != new_obs.array_element_type_counts.size() ||
-            !std::equal(old_obs.array_element_type_counts.begin(),
-                        old_obs.array_element_type_counts.end(),
-                        new_obs.array_element_type_counts.begin(),
-                        [](const auto& a, const auto& b) { return a.first == b.first; }) ||
-            (old_obs.heterogeneous_array_count == 0 && new_obs.heterogeneous_array_count > 0)) {
-            record_drift(DriftCategory::ArrayElementTypeChange, path,
-                         new_obs.heterogeneous_array_count > 0
-                             ? "Array element types changed (heterogeneous elements observed)"
-                             : "Array element types changed",
-                         ts, bumped);
+        if (old_fs.array_elem_mask != new_arr_mask || (!old_fs.hetero_array && new_hetero)) {
+            emit(DriftCategory::ArrayElementTypeChange, path,
+                 new_hetero ? "Array element types changed (heterogeneous elements observed)"
+                            : "Array element types changed");
         }
 
-        const bool old_nullable = (old_obs.null_count > 0) ||
-                                  (before.document_count > old_obs.presence_count);
-        const bool new_nullable = (new_obs.null_count > 0) ||
-                                  (after.document_count > new_obs.presence_count);
-        if (old_nullable != new_nullable) {
-            record_drift(DriftCategory::NullabilityChange, path,
-                         new_nullable ? "Field became nullable or optional"
-                                      : "Field became consistently present and non-null",
-                         ts, bumped);
+        if (old_fs.nullable_or_optional != new_nullable) {
+            emit(DriftCategory::NullabilityChange, path,
+                 new_nullable ? "Field became nullable or optional"
+                              : "Field became consistently present and non-null");
         }
     }
 
-    for (const auto& [path, old_obs] : before.fields) {
-        (void)old_obs;
+    for (const auto& [path, old_fs] : before) {
+        (void)old_fs;
         if (!after.fields.contains(path)) {
-            record_drift(DriftCategory::FieldNoLongerObserved, path,
-                         "Field is no longer observed in any document", ts, bumped);
+            emit(DriftCategory::FieldNoLongerObserved, path,
+                 "Field is no longer observed in any document");
         }
     }
+    (void)ts;
+}
+
+}  // namespace
+
+void SchemaRegistry::compare_and_emit_drift(const ObservedSchema& before,
+                                            const ObservedSchema& after, std::string_view ts) {
+    bool bumped = false;
+    emit_shape_drift(capture_shape(before), after, ts,
+                     [&](DriftCategory cat, std::string path, std::string details) {
+                         record_drift(cat, std::move(path), std::move(details), ts, bumped);
+                     });
 }
 
 void SchemaRegistry::observe_insert(const nlohmann::json& doc) {
     const std::string ts = current_utc_timestamp();
-    ObservedSchema before = observed_;
+    const CompactShapeSnapshot before = capture_shape(observed_);
     DocObservationMap facts;
     extract_doc_facts(doc, "", observed_.sample_policy, facts);
     apply_doc_delta(observed_, facts, +1, ts);
-    compare_and_emit_drift(before, observed_, ts);
+    bool bumped = false;
+    emit_shape_drift(before, observed_, ts,
+                     [&](DriftCategory cat, std::string path, std::string details) {
+                         record_drift(cat, std::move(path), std::move(details), ts, bumped);
+                     });
 }
 
 void SchemaRegistry::observe_update(const nlohmann::json& old_doc, const nlohmann::json& new_doc) {
     const std::string ts = current_utc_timestamp();
-    ObservedSchema before = observed_;
+    const CompactShapeSnapshot before = capture_shape(observed_);
     DocObservationMap old_facts;
     DocObservationMap new_facts;
     extract_doc_facts(old_doc, "", observed_.sample_policy, old_facts);
     extract_doc_facts(new_doc, "", observed_.sample_policy, new_facts);
     apply_doc_delta(observed_, old_facts, -1, ts);
     apply_doc_delta(observed_, new_facts, +1, ts);
-    compare_and_emit_drift(before, observed_, ts);
+    bool bumped = false;
+    emit_shape_drift(before, observed_, ts,
+                     [&](DriftCategory cat, std::string path, std::string details) {
+                         record_drift(cat, std::move(path), std::move(details), ts, bumped);
+                     });
 }
 
 void SchemaRegistry::observe_delete(const nlohmann::json& old_doc) {
     const std::string ts = current_utc_timestamp();
-    ObservedSchema before = observed_;
+    const CompactShapeSnapshot before = capture_shape(observed_);
     DocObservationMap old_facts;
     extract_doc_facts(old_doc, "", observed_.sample_policy, old_facts);
     apply_doc_delta(observed_, old_facts, -1, ts);
-    compare_and_emit_drift(before, observed_, ts);
+    bool bumped = false;
+    emit_shape_drift(before, observed_, ts,
+                     [&](DriftCategory cat, std::string path, std::string details) {
+                         record_drift(cat, std::move(path), std::move(details), ts, bumped);
+                     });
 }
 
 void SchemaRegistry::recompute(const std::vector<nlohmann::json>& docs, std::size_t sample_limit,
@@ -1055,6 +1132,45 @@ Result<ValidationReport> SchemaRegistry::check_write(const nlohmann::json& doc) 
                           report.format_summary());
     }
     return report;
+}
+
+SchemaPreviewResult SchemaRegistry::preview_candidates(
+    const std::vector<nlohmann::json>& candidates) const {
+    SchemaPreviewResult out;
+    out.sample_count = candidates.size();
+    out.validation_mode = enforced_.mode;
+
+    // 1. Standalone sample schema inference
+    SchemaRegistry sample_only;
+    sample_only.set_sample_policy(observed_.sample_policy);
+    sample_only.recompute(candidates, 0, true);
+    out.proposed_schema = sample_only.observed();
+
+    // 2. Non-mutating shadow simulation for drift prediction & rule validation
+    SchemaRegistry shadow = *this;
+    shadow.drift_events_.clear();
+    static constexpr std::size_t kMaxPreviewErrors = 25;
+    for (const auto& doc : candidates) {
+        if (enforced_.mode != ValidationMode::Off) {
+            const ValidationReport rep = validate_document(doc);
+            if (rep.valid) {
+                ++out.valid_count;
+            } else {
+                ++out.invalid_count;
+                for (const auto& iss : rep.issues) {
+                    if (out.sample_errors.size() >= kMaxPreviewErrors) {
+                        break;
+                    }
+                    out.sample_errors.push_back(iss);
+                }
+            }
+        } else {
+            ++out.valid_count;
+        }
+        shadow.observe_insert(doc);
+    }
+    out.predicted_drift = std::move(shadow.drift_events_);
+    return out;
 }
 
 }  // namespace nexus

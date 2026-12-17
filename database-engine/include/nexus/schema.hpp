@@ -207,6 +207,18 @@ struct ValidationReport {
     [[nodiscard]] std::string format_summary() const;
 };
 
+struct SchemaPreviewResult {
+    std::size_t sample_count{0};
+    ObservedSchema proposed_schema;
+    std::vector<DriftEvent> predicted_drift;
+    ValidationMode validation_mode{ValidationMode::Off};
+    std::size_t valid_count{0};
+    std::size_t invalid_count{0};
+    std::vector<ValidationIssue> sample_errors;
+
+    [[nodiscard]] nlohmann::json to_json() const;
+};
+
 /// Validates deterministic schema inference, drift tracking, and rule enforcement per collection.
 class SchemaRegistry {
 public:
@@ -256,6 +268,10 @@ public:
     /// - `Warn`: validates and returns report (writes proceed with recorded warnings)
     /// - `Reject`: rejects with `ErrorCode::SchemaValidationFailed` on any violation
     [[nodiscard]] Result<ValidationReport> check_write(const nlohmann::json& doc) const;
+
+    /// Computes non-mutating preview of sample schema, validation errors, and predicted drift.
+    [[nodiscard]] SchemaPreviewResult preview_candidates(
+        const std::vector<nlohmann::json>& candidates) const;
 
     void reset_observations();
 

@@ -38,11 +38,13 @@ docs/
 *.nxcat
 *.nxcat.tmp
 *.wal
+*.wal.tmp
 *.idx
 *.db
 data/
 tmp/
-my_query_db/
+ingestion_jobs/
+my_*_db/
 
 # Secrets & local environment
 .env
