@@ -3,8 +3,35 @@
 #include "nexus/slotted_page.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstdlib>
 
 namespace nexus {
+
+Status RecordManager::finalize_page_mutation(
+    PinnedPage& pinned, SlottedPage& page,
+    std::span<const std::uint8_t, kPageSize> before_image) {
+    if (wal_runtime_ != nullptr && wal_runtime_->enabled && wal_runtime_->wal.has_value() &&
+        wal_runtime_->txn.has_active_transaction()) {
+        const TxnId tid = *wal_runtime_->txn.active_txn_id();
+        const Lsn lsn = wal_runtime_->wal->reserve_next_lsn();
+        page.set_lsn(lsn);
+        auto log_res = wal_runtime_->txn.log_page_write(tid, collection_id_, page.page_id(),
+                                                        before_image, page.bytes(), lsn);
+        if (!log_res.ok()) {
+            return log_res.error();
+        }
+        if (wal_runtime_->crash_point == CrashPoint::AfterWalPageWriteBeforeDataFlush) {
+            (void)wal_runtime_->wal->flush();
+            std::_Exit(99);
+        }
+    }
+
+    const auto updated_bytes = page.bytes();
+    std::copy(updated_bytes.begin(), updated_bytes.end(), pinned.bytes().begin());
+    pinned.mark_dirty();
+    return pinned.unpin();
+}
 
 Result<RecordId> RecordManager::try_insert_into_page(PageId page_id,
                                                      std::span<const std::uint8_t> payload) {
@@ -13,6 +40,9 @@ Result<RecordId> RecordManager::try_insert_into_page(PageId page_id,
         return pinned_res.error();
     }
     PinnedPage pinned = std::move(pinned_res.value());
+
+    std::array<std::uint8_t, kPageSize> before_image{};
+    std::copy(pinned.bytes().begin(), pinned.bytes().end(), before_image.begin());
 
     auto page_res = SlottedPage::from_bytes(pinned.bytes());
     if (!page_res.ok()) {
@@ -30,12 +60,9 @@ Result<RecordId> RecordManager::try_insert_into_page(PageId page_id,
         return rid_res.error();
     }
 
-    const auto updated_bytes = page.bytes();
-    std::copy(updated_bytes.begin(), updated_bytes.end(), pinned.bytes().begin());
-    pinned.mark_dirty();
-    const Status unpin_st = pinned.unpin();
-    if (!unpin_st.ok()) {
-        return unpin_st.error();
+    const Status fin = finalize_page_mutation(pinned, page, before_image);
+    if (!fin.ok()) {
+        return fin.error();
     }
     return rid_res.value();
 }
@@ -130,6 +157,9 @@ Status RecordManager::update_record_in_place(const RecordId& rid,
     }
     PinnedPage pinned = std::move(pinned_res.value());
 
+    std::array<std::uint8_t, kPageSize> before_image{};
+    std::copy(pinned.bytes().begin(), pinned.bytes().end(), before_image.begin());
+
     auto page_res = SlottedPage::from_bytes(pinned.bytes());
     if (!page_res.ok()) {
         return page_res.error();
@@ -145,10 +175,7 @@ Status RecordManager::update_record_in_place(const RecordId& rid,
     }
 
     free_space_hints_[rid.page_id] = page.total_free_space();
-    const auto updated_bytes = page.bytes();
-    std::copy(updated_bytes.begin(), updated_bytes.end(), pinned.bytes().begin());
-    pinned.mark_dirty();
-    return pinned.unpin();
+    return finalize_page_mutation(pinned, page, before_image);
 }
 
 Result<RecordId> RecordManager::replace_record(const RecordId& rid,
@@ -197,6 +224,9 @@ Status RecordManager::delete_record(const RecordId& rid) {
     }
     PinnedPage pinned = std::move(pinned_res.value());
 
+    std::array<std::uint8_t, kPageSize> before_image{};
+    std::copy(pinned.bytes().begin(), pinned.bytes().end(), before_image.begin());
+
     auto page_res = SlottedPage::from_bytes(pinned.bytes());
     if (!page_res.ok()) {
         return page_res.error();
@@ -212,10 +242,7 @@ Status RecordManager::delete_record(const RecordId& rid) {
     }
 
     free_space_hints_[rid.page_id] = page.total_free_space();
-    const auto updated_bytes = page.bytes();
-    std::copy(updated_bytes.begin(), updated_bytes.end(), pinned.bytes().begin());
-    pinned.mark_dirty();
-    return pinned.unpin();
+    return finalize_page_mutation(pinned, page, before_image);
 }
 
 Status RecordManager::flush() {

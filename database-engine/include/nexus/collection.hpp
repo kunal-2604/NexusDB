@@ -5,6 +5,7 @@
 #include "nexus/error.hpp"
 #include "nexus/index_manager.hpp"
 #include "nexus/storage_types.hpp"
+#include "nexus/transaction_manager.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -135,6 +136,15 @@ public:
 
     /// Internal hook used by CatalogManager to persist index metadata changes.
     void set_metadata_change_hook(std::function<Status()> hook);
+
+    /// Attaches shared WAL/Transaction runtime to a persistent collection.
+    void attach_wal(std::shared_ptr<WalRuntime> runtime) noexcept;
+
+    /// Rolls back logged page images for this collection during transaction abort and rebuilds indexes.
+    [[nodiscard]] Status rollback_pages_and_reload(const std::vector<TxnUndoPage>& undo_pages);
+
+    /// Rebuilds primary and secondary indexes by scanning live slotted pages on disk.
+    [[nodiscard]] Status rebuild_indexes_from_disk();
 
 private:
     friend class DocumentManager;

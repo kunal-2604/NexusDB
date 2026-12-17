@@ -1,5 +1,7 @@
 #include "nexus/buffer_pool.hpp"
 
+#include "nexus/slotted_page.hpp"
+
 #include <algorithm>
 #include <limits>
 #include <utility>
@@ -85,6 +87,10 @@ Result<std::span<std::uint8_t, kPageSize>> BufferPool::fetch_page(PageId page_id
 
     if (victim.valid) {
         if (victim.dirty) {
+            const Status wal_st = enforce_wal_before_write(victim.data);
+            if (!wal_st.ok()) {
+                return wal_st.error();
+            }
             const Status wr = file_manager_->write_page(victim.page_id, victim.data);
             if (!wr.ok()) {
                 return wr.error();
@@ -155,6 +161,10 @@ Status BufferPool::flush_page(PageId page_id) {
     }
     Frame& frame = frames_[it->second];
     if (frame.valid && frame.dirty) {
+        const Status wal_st = enforce_wal_before_write(frame.data);
+        if (!wal_st.ok()) {
+            return wal_st.error();
+        }
         const Status wr = file_manager_->write_page(frame.page_id, frame.data);
         if (!wr.ok()) {
             return wr.error();
@@ -176,6 +186,10 @@ Status BufferPool::flush_all() {
     std::sort(dirty_list.begin(), dirty_list.end());
 
     for (const auto& [page_id, idx] : dirty_list) {
+        const Status wal_st = enforce_wal_before_write(frames_[idx].data);
+        if (!wal_st.ok()) {
+            return wal_st.error();
+        }
         const Status wr = file_manager_->write_page(page_id, frames_[idx].data);
         if (!wr.ok()) {
             return wr.error();
@@ -185,6 +199,43 @@ Status BufferPool::flush_all() {
     }
 
     return file_manager_->sync();
+}
+
+Status BufferPool::overwrite_page_for_undo(PageId page_id,
+                                           std::span<const std::uint8_t, kPageSize> bytes) {
+    const auto it = page_table_.find(page_id);
+    if (it != page_table_.end()) {
+        Frame& frame = frames_[it->second];
+        std::copy(bytes.begin(), bytes.end(), frame.data.begin());
+        frame.dirty = false;
+    }
+    return file_manager_->write_page(page_id, bytes);
+}
+
+void BufferPool::discard_page(PageId page_id) noexcept {
+    const auto it = page_table_.find(page_id);
+    if (it != page_table_.end()) {
+        Frame& frame = frames_[it->second];
+        frame.valid = false;
+        frame.dirty = false;
+        frame.pin_count = 0;
+        frame.page_id = kInvalidPageId;
+        page_table_.erase(it);
+    }
+}
+
+Status BufferPool::enforce_wal_before_write(std::span<const std::uint8_t, kPageSize> page_bytes) {
+    if (wal_runtime_ == nullptr || !wal_runtime_->enabled || !wal_runtime_->wal.has_value()) {
+        return Status::success();
+    }
+    auto hdr = PageHeader::decode(page_bytes);
+    if (!hdr.ok()) {
+        return hdr.error();
+    }
+    if (hdr.value().lsn > 0) {
+        return wal_runtime_->wal->flush_up_to(hdr.value().lsn);
+    }
+    return Status::success();
 }
 
 bool BufferPool::is_cached(PageId page_id) const noexcept {

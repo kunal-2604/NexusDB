@@ -284,6 +284,43 @@ Status FileManager::write_file_header(const FileHeader& updated_header) {
     return Status::success();
 }
 
+Status FileManager::truncate_to_pages(std::uint64_t new_page_count) {
+    if (!is_open()) {
+        return make_error(ErrorCode::IoError, "Collection file is closed");
+    }
+    if (new_page_count == 0) {
+        return make_error(ErrorCode::InvalidArgument, "File must retain at least Page 0");
+    }
+    if (file_ != nullptr) {
+        (void)commit_file(file_);
+        std::fclose(file_);
+        file_ = nullptr;
+    }
+
+    std::error_code ec;
+    std::filesystem::resize_file(path_, static_cast<std::uintmax_t>(new_page_count * kPageSize), ec);
+    file_ = open_binary_file(path_, "rb+");
+    if (ec) {
+        return make_error(ErrorCode::IoError, "Failed to truncate collection file", ec.message());
+    }
+    if (file_ == nullptr) {
+        return make_error(ErrorCode::IoError, "Failed to reopen collection file after truncate",
+                          path_.string());
+    }
+
+    std::array<std::uint8_t, kPageSize> page0{};
+    const Status rd = read_raw_page(0, page0);
+    if (!rd.ok()) {
+        return rd.error();
+    }
+    auto decoded = FileHeader::decode(page0);
+    if (!decoded.ok()) {
+        return decoded.error();
+    }
+    header_ = decoded.value();
+    return Status::success();
+}
+
 Status FileManager::sync() {
     if (!is_open()) {
         return make_error(ErrorCode::IoError, "Collection file is closed");

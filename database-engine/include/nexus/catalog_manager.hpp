@@ -2,6 +2,8 @@
 
 #include "nexus/collection.hpp"
 #include "nexus/error.hpp"
+#include "nexus/recovery_manager.hpp"
+#include "nexus/transaction_manager.hpp"
 
 #include <array>
 #include <cstddef>
@@ -10,6 +12,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -48,7 +51,8 @@ public:
         std::size_t buffer_pool_frames, bool overwrite = false);
 
     [[nodiscard]] static Result<std::pair<CatalogManager, std::string>> open_persistent(
-        const std::filesystem::path& directory, std::size_t buffer_pool_frames);
+        const std::filesystem::path& directory, std::size_t buffer_pool_frames,
+        CrashPoint crash_point = CrashPoint::None);
 
     [[nodiscard]] bool is_persistent() const noexcept {
         return persistent_;
@@ -78,6 +82,22 @@ public:
     [[nodiscard]] Status flush();
     [[nodiscard]] Status close();
 
+    // Phase 07: Transactions, WAL, recovery, and checkpoints
+    [[nodiscard]] Result<TxnId> begin_transaction();
+    [[nodiscard]] Status commit_transaction(TxnId txn_id);
+    [[nodiscard]] Status abort_transaction(TxnId txn_id);
+    [[nodiscard]] Status checkpoint();
+
+    [[nodiscard]] bool has_active_transaction() const noexcept;
+    [[nodiscard]] std::optional<TxnId> active_transaction_id() const noexcept;
+    void set_crash_point(CrashPoint cp) noexcept;
+    [[nodiscard]] CrashPoint crash_point() const noexcept;
+    [[nodiscard]] const RecoveryReport& last_recovery_report() const noexcept {
+        return last_recovery_report_;
+    }
+    [[nodiscard]] Lsn wal_flushed_lsn() const noexcept;
+    [[nodiscard]] Lsn wal_last_lsn() const noexcept;
+
 private:
     [[nodiscard]] Status save_catalog_file() const;
     void rebind_hooks();
@@ -88,6 +108,9 @@ private:
     std::string database_name_;
     std::size_t buffer_pool_frames_{Collection::kDefaultBufferPoolFrames};
     std::uint64_t next_collection_id_{1};
+    // Declared before collections_by_name_ so WAL outlives Collection destructors.
+    std::shared_ptr<WalRuntime> wal_runtime_;
+    RecoveryReport last_recovery_report_{};
     std::map<std::string, std::unique_ptr<Collection>, std::less<>> collections_by_name_;
     std::unordered_map<std::uint64_t, std::string> names_by_id_;
     std::map<std::string, std::string, std::less<>> relpaths_by_name_;

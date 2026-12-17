@@ -5,12 +5,15 @@
 #include "nexus/index_manager.hpp"
 #include "nexus/page_allocator.hpp"
 #include "nexus/record_manager.hpp"
+#include "nexus/transaction_manager.hpp"
 
+#include <memory>
 #include <utility>
 
 namespace nexus {
 
 struct DiskCollectionState {
+    std::shared_ptr<WalRuntime> wal_runtime;
     FileManager file_manager;
     BufferPool buffer_pool;
     PageAllocator allocator;

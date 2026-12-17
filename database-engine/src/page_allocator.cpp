@@ -3,13 +3,39 @@
 #include "nexus/slotted_page.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstdlib>
 
 namespace nexus {
+
+Status PageAllocator::log_header_update(const FileHeader& before_hdr,
+                                        const FileHeader& after_hdr) {
+    std::array<std::uint8_t, kPageSize> before_page0{};
+    std::array<std::uint8_t, kPageSize> after_page0{};
+    const Status enc_b = before_hdr.encode_into(before_page0);
+    if (!enc_b.ok()) {
+        return enc_b.error();
+    }
+    const Status enc_a = after_hdr.encode_into(after_page0);
+    if (!enc_a.ok()) {
+        return enc_a.error();
+    }
+    const TxnId tid = *wal_runtime_->txn.active_txn_id();
+    auto log_res = wal_runtime_->txn.log_page_write(tid, collection_id_, 0, before_page0, after_page0);
+    if (!log_res.ok()) {
+        return log_res.error();
+    }
+    return Status::success();
+}
 
 Result<PageId> PageAllocator::allocate_page(PageType type) {
     if (type == PageType::Invalid) {
         return make_error(ErrorCode::InvalidArgument, "Cannot allocate PageType::Invalid");
     }
+
+    const bool wal_active = wal_runtime_ != nullptr && wal_runtime_->enabled &&
+                            wal_runtime_->wal.has_value() &&
+                            wal_runtime_->txn.has_active_transaction();
 
     FileHeader hdr = file_manager_->file_header();
     if (hdr.first_free_page_id != 0) {
@@ -19,6 +45,8 @@ Result<PageId> PageAllocator::allocate_page(PageType type) {
             return pinned_res.error();
         }
         PinnedPage pinned = std::move(pinned_res.value());
+        std::array<std::uint8_t, kPageSize> before_recycled{};
+        std::copy(pinned.bytes().begin(), pinned.bytes().end(), before_recycled.begin());
 
         auto page_res = SlottedPage::from_bytes(pinned.bytes());
         if (!page_res.ok()) {
@@ -34,7 +62,28 @@ Result<PageId> PageAllocator::allocate_page(PageType type) {
             return fresh_res.error();
         }
 
+        const FileHeader before_hdr = hdr;
         hdr.first_free_page_id = next_free.value();
+
+        if (wal_active) {
+            const Status hdr_log = log_header_update(before_hdr, hdr);
+            if (!hdr_log.ok()) {
+                return hdr_log.error();
+            }
+            const Lsn lsn = wal_runtime_->wal->reserve_next_lsn();
+            fresh_res.value().set_lsn(lsn);
+            const TxnId tid = *wal_runtime_->txn.active_txn_id();
+            auto pg_log = wal_runtime_->txn.log_page_write(
+                tid, collection_id_, recycled_id, before_recycled, fresh_res.value().bytes(), lsn);
+            if (!pg_log.ok()) {
+                return pg_log.error();
+            }
+            if (wal_runtime_->crash_point == CrashPoint::AfterWalPageWriteBeforeDataFlush) {
+                (void)wal_runtime_->wal->flush();
+                std::_Exit(99);
+            }
+        }
+
         const Status hdr_st = file_manager_->write_file_header(hdr);
         if (!hdr_st.ok()) {
             return hdr_st.error();
@@ -54,6 +103,27 @@ Result<PageId> PageAllocator::allocate_page(PageType type) {
     auto fresh_res = SlottedPage::create(new_id, type);
     if (!fresh_res.ok()) {
         return fresh_res.error();
+    }
+    if (wal_active) {
+        const FileHeader before_hdr = hdr;
+        FileHeader after_hdr = hdr;
+        after_hdr.page_count = new_id + 1ULL;
+        const Status hdr_log = log_header_update(before_hdr, after_hdr);
+        if (!hdr_log.ok()) {
+            return hdr_log.error();
+        }
+        const Lsn lsn = wal_runtime_->wal->reserve_next_lsn();
+        fresh_res.value().set_lsn(lsn);
+        const TxnId tid = *wal_runtime_->txn.active_txn_id();
+        auto pg_log = wal_runtime_->txn.log_page_write(tid, collection_id_, new_id, {},
+                                                       fresh_res.value().bytes(), lsn);
+        if (!pg_log.ok()) {
+            return pg_log.error();
+        }
+        if (wal_runtime_->crash_point == CrashPoint::AfterWalPageWriteBeforeDataFlush) {
+            (void)wal_runtime_->wal->flush();
+            std::_Exit(99);
+        }
     }
     return file_manager_->append_page(fresh_res.value().bytes());
 }
@@ -75,6 +145,8 @@ Status PageAllocator::free_page(PageId page_id) {
         return pinned_res.error();
     }
     PinnedPage pinned = std::move(pinned_res.value());
+    std::array<std::uint8_t, kPageSize> before_target{};
+    std::copy(pinned.bytes().begin(), pinned.bytes().end(), before_target.begin());
 
     auto existing = SlottedPage::from_bytes(pinned.bytes());
     if (!existing.ok()) {
@@ -95,7 +167,31 @@ Status PageAllocator::free_page(PageId page_id) {
         return link_st.error();
     }
 
+    const FileHeader before_hdr = hdr;
     hdr.first_free_page_id = page_id;
+
+    const bool wal_active = wal_runtime_ != nullptr && wal_runtime_->enabled &&
+                            wal_runtime_->wal.has_value() &&
+                            wal_runtime_->txn.has_active_transaction();
+    if (wal_active) {
+        const Status hdr_log = log_header_update(before_hdr, hdr);
+        if (!hdr_log.ok()) {
+            return hdr_log.error();
+        }
+        const Lsn lsn = wal_runtime_->wal->reserve_next_lsn();
+        free_page_res.value().set_lsn(lsn);
+        const TxnId tid = *wal_runtime_->txn.active_txn_id();
+        auto pg_log = wal_runtime_->txn.log_page_write(
+            tid, collection_id_, page_id, before_target, free_page_res.value().bytes(), lsn);
+        if (!pg_log.ok()) {
+            return pg_log.error();
+        }
+        if (wal_runtime_->crash_point == CrashPoint::AfterWalPageWriteBeforeDataFlush) {
+            (void)wal_runtime_->wal->flush();
+            std::_Exit(99);
+        }
+    }
+
     const Status hdr_st = file_manager_->write_file_header(hdr);
     if (!hdr_st.ok()) {
         return hdr_st.error();

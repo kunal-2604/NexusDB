@@ -92,10 +92,23 @@ Result<std::unique_ptr<Collection>> Collection::open_persistent(
         }
     }
 
-    // Rebuild primary and secondary indexes deterministically by scanning all live records on disk.
-    const std::uint64_t total_pages = col->disk_->file_manager.page_count();
+    const Status rebuild_st = col->rebuild_indexes_from_disk();
+    if (!rebuild_st.ok()) {
+        return rebuild_st.error();
+    }
+
+    return col;
+}
+
+Status Collection::rebuild_indexes_from_disk() {
+    if (disk_ == nullptr || !disk_->open || !disk_->file_manager.is_open()) {
+        return make_error(ErrorCode::DatabaseClosed, "Persistent collection is closed");
+    }
+
+    disk_->index_manager.clear_all_entries();
+    const std::uint64_t total_pages = disk_->file_manager.page_count();
     for (PageId pid = 1; pid < total_pages; ++pid) {
-        auto pinned_res = col->disk_->buffer_pool.fetch_pinned(pid);
+        auto pinned_res = disk_->buffer_pool.fetch_pinned(pid);
         if (!pinned_res.ok()) {
             return pinned_res.error();
         }
@@ -126,19 +139,18 @@ Result<std::unique_ptr<Collection>> Collection::open_persistent(
                 return doc_res.error();
             }
             const Status pk_st =
-                col->disk_->index_manager.primary().insert_doc_id(doc_res.value().id(), rid);
+                disk_->index_manager.primary().insert_doc_id(doc_res.value().id(), rid);
             if (!pk_st.ok()) {
                 return pk_st.error();
             }
             const Status sec_st =
-                col->disk_->index_manager.on_insert(doc_res.value().json(), rid);
+                disk_->index_manager.on_insert(doc_res.value().json(), rid);
             if (!sec_st.ok()) {
                 return sec_st.error();
             }
         }
     }
-
-    return col;
+    return Status::success();
 }
 
 IndexManager& Collection::active_indexes() noexcept {
@@ -720,6 +732,75 @@ Result<IndexConsistencyReport> Collection::check_index_consistency() const {
 
 void Collection::set_metadata_change_hook(std::function<Status()> hook) {
     on_metadata_changed_ = std::move(hook);
+}
+
+void Collection::attach_wal(std::shared_ptr<WalRuntime> runtime) noexcept {
+    if (disk_ == nullptr) {
+        return;
+    }
+    disk_->wal_runtime = runtime;
+    disk_->buffer_pool.set_wal(runtime);
+    disk_->allocator.attach_wal(runtime, metadata_.id);
+    disk_->record_manager.attach_wal(runtime, metadata_.id);
+}
+
+Status Collection::rollback_pages_and_reload(const std::vector<TxnUndoPage>& undo_pages) {
+    if (disk_ == nullptr || !disk_->open || !disk_->file_manager.is_open()) {
+        return make_error(ErrorCode::DatabaseClosed, "Persistent collection is closed");
+    }
+
+    bool any_modified = false;
+    bool need_truncate = false;
+    for (auto it = undo_pages.rbegin(); it != undo_pages.rend(); ++it) {
+        if (it->collection_id != metadata_.id) {
+            continue;
+        }
+        any_modified = true;
+        if (it->before_image.empty()) {
+            if (it->page_id == 0) {
+                return make_error(ErrorCode::WalError, "Invalid empty before-image for Page 0");
+            }
+            disk_->buffer_pool.discard_page(it->page_id);
+            need_truncate = true;
+            continue;
+        }
+        if (it->before_image.size() != kPageSize) {
+            return make_error(ErrorCode::WalError, "Undo before-image size is not kPageSize");
+        }
+        std::span<const std::uint8_t, kPageSize> img(it->before_image.data(), kPageSize);
+        if (it->page_id == 0) {
+            auto hdr_res = FileHeader::decode(img);
+            if (!hdr_res.ok()) {
+                return hdr_res.error();
+            }
+            const Status wr = disk_->file_manager.write_file_header(hdr_res.value());
+            if (!wr.ok()) {
+                return wr.error();
+            }
+        } else {
+            const Status ow = disk_->buffer_pool.overwrite_page_for_undo(it->page_id, img);
+            if (!ow.ok()) {
+                return ow.error();
+            }
+        }
+    }
+
+    if (!any_modified) {
+        return Status::success();
+    }
+    if (need_truncate) {
+        const Status tr =
+            disk_->file_manager.truncate_to_pages(disk_->file_manager.file_header().page_count);
+        if (!tr.ok()) {
+            return tr.error();
+        }
+    }
+    const Status sy = disk_->file_manager.sync();
+    if (!sy.ok()) {
+        return sy.error();
+    }
+    disk_->record_manager.reset_scan_hints();
+    return rebuild_indexes_from_disk();
 }
 
 }  // namespace nexus

@@ -35,7 +35,9 @@ void print_usage() {
         << "  nexus_db --db <dir> query <json_query>\n"
         << "  nexus_db --db <dir> explain <json_query>\n"
         << "  nexus_db --db <dir> check-consistency <col>\n"
-        << "  nexus_db --db <dir> repl [db_name]\n";
+        << "  nexus_db --db <dir> checkpoint\n"
+        << "  nexus_db --db <dir> wal-status\n"
+        << "  nexus_db --db <dir> repl [db_name]   (supports begin/commit/abort/checkpoint/wal-status)\n";
 }
 
 std::vector<std::string> tokenize_repl_line(std::string_view line) {
@@ -144,6 +146,83 @@ int execute_command(nexus::Database& db, const std::vector<std::string>& args) {
             return 1;
         }
         std::cout << "Flushed.\n";
+        return 0;
+    }
+    if (cmd == "begin") {
+        auto txn_res = db.begin_transaction();
+        if (!txn_res.ok()) {
+            std::cerr << txn_res.error().format() << '\n';
+            return 1;
+        }
+        std::cout << "Transaction started: txn_id=" << txn_res.value() << '\n';
+        return 0;
+    }
+    if (cmd == "commit") {
+        const auto active = db.active_transaction_id();
+        nexus::TxnId tid = active.value_or(0ULL);
+        if (args.size() >= 2) {
+            try {
+                tid = std::stoull(args[1]);
+            } catch (...) {
+                std::cerr << "Invalid txn_id: " << args[1] << '\n';
+                return 1;
+            }
+        } else if (!active.has_value()) {
+            std::cerr << "No active transaction to commit\n";
+            return 1;
+        }
+        const auto st = db.commit_transaction(tid);
+        if (!st.ok()) {
+            std::cerr << st.error().format() << '\n';
+            return 1;
+        }
+        std::cout << "Committed txn_id=" << tid << '\n';
+        return 0;
+    }
+    if (cmd == "abort") {
+        const auto active = db.active_transaction_id();
+        nexus::TxnId tid = active.value_or(0ULL);
+        if (args.size() >= 2) {
+            try {
+                tid = std::stoull(args[1]);
+            } catch (...) {
+                std::cerr << "Invalid txn_id: " << args[1] << '\n';
+                return 1;
+            }
+        } else if (!active.has_value()) {
+            std::cerr << "No active transaction to abort\n";
+            return 1;
+        }
+        const auto st = db.abort_transaction(tid);
+        if (!st.ok()) {
+            std::cerr << st.error().format() << '\n';
+            return 1;
+        }
+        std::cout << "Aborted txn_id=" << tid << '\n';
+        return 0;
+    }
+    if (cmd == "checkpoint") {
+        const auto st = db.checkpoint();
+        if (!st.ok()) {
+            std::cerr << st.error().format() << '\n';
+            return 1;
+        }
+        std::cout << "Checkpoint complete (flushed_lsn=" << db.wal_flushed_lsn() << ")\n";
+        return 0;
+    }
+    if (cmd == "wal-status") {
+        const auto& rec = db.last_recovery_report();
+        const auto active = db.active_transaction_id();
+        std::cout << "WAL flushed_lsn=" << db.wal_flushed_lsn()
+                  << " last_lsn=" << db.wal_last_lsn()
+                  << " active_txn=" << (active.has_value() ? std::to_string(*active) : "none")
+                  << "\nRecovery: wal_existed=" << (rec.wal_existed ? "true" : "false")
+                  << " committed=" << rec.committed_txns
+                  << " aborted=" << rec.aborted_txns
+                  << " recovered_active=" << rec.recovered_active_txns
+                  << " redo_pages=" << rec.redo_pages_applied
+                  << " undo_pages=" << rec.undo_pages_applied
+                  << " truncated_tail=" << (rec.truncated_tail ? "true" : "false") << '\n';
         return 0;
     }
     if (cmd == "list-collections") {

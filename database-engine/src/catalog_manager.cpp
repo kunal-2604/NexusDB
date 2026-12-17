@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <utility>
@@ -23,6 +24,8 @@ namespace {
 
 constexpr std::string_view kCatalogFilename = "catalog.nxcat";
 constexpr std::string_view kCatalogTempFilename = "catalog.nxcat.tmp";
+constexpr std::string_view kWalFilename = "nexus.wal";
+constexpr std::string_view kWalTempFilename = "nexus.wal.tmp";
 constexpr std::string_view kCollectionsDir = "collections";
 
 bool is_ascii_alnum(char ch) noexcept {
@@ -113,6 +116,8 @@ CatalogManager::CatalogManager(CatalogManager&& other) noexcept
       database_name_(std::move(other.database_name_)),
       buffer_pool_frames_(other.buffer_pool_frames_),
       next_collection_id_(other.next_collection_id_),
+      wal_runtime_(std::move(other.wal_runtime_)),
+      last_recovery_report_(other.last_recovery_report_),
       collections_by_name_(std::move(other.collections_by_name_)),
       names_by_id_(std::move(other.names_by_id_)),
       relpaths_by_name_(std::move(other.relpaths_by_name_)) {
@@ -128,6 +133,8 @@ CatalogManager& CatalogManager::operator=(CatalogManager&& other) noexcept {
         database_name_ = std::move(other.database_name_);
         buffer_pool_frames_ = other.buffer_pool_frames_;
         next_collection_id_ = other.next_collection_id_;
+        wal_runtime_ = std::move(other.wal_runtime_);
+        last_recovery_report_ = other.last_recovery_report_;
         collections_by_name_ = std::move(other.collections_by_name_);
         names_by_id_ = std::move(other.names_by_id_);
         relpaths_by_name_ = std::move(other.relpaths_by_name_);
@@ -210,13 +217,15 @@ Result<CatalogManager> CatalogManager::create_persistent(
 
     const std::filesystem::path cat_path = directory / kCatalogFilename;
     std::error_code ec;
-    if (std::filesystem::exists(cat_path, ec)) {
+    if (std::filesystem::exists(cat_path, ec) || std::filesystem::exists(directory / kWalFilename, ec)) {
         if (!overwrite) {
             return make_error(ErrorCode::FileAlreadyExists,
                               "Database already exists at directory", directory.string());
         }
         std::filesystem::remove_all(directory / kCollectionsDir, ec);
         std::filesystem::remove(cat_path, ec);
+        std::filesystem::remove(directory / kWalFilename, ec);
+        std::filesystem::remove(directory / kWalTempFilename, ec);
     }
 
     std::filesystem::create_directories(directory / kCollectionsDir, ec);
@@ -225,12 +234,21 @@ Result<CatalogManager> CatalogManager::create_persistent(
                           ec.message());
     }
 
+    auto wal_res = WalManager::open_or_create(directory / kWalFilename, 0);
+    if (!wal_res.ok()) {
+        return wal_res.error();
+    }
+
     CatalogManager mgr;
     mgr.persistent_ = true;
     mgr.open_ = true;
     mgr.directory_ = directory;
     mgr.database_name_ = std::move(database_name);
     mgr.buffer_pool_frames_ = buffer_pool_frames;
+    mgr.wal_runtime_ = std::make_shared<WalRuntime>();
+    mgr.wal_runtime_->wal = std::move(wal_res.value());
+    mgr.wal_runtime_->txn.set_wal(&(*mgr.wal_runtime_->wal), 1);
+    mgr.wal_runtime_->enabled = true;
 
     const Status save_st = mgr.save_catalog_file();
     if (!save_st.ok()) {
@@ -240,7 +258,7 @@ Result<CatalogManager> CatalogManager::create_persistent(
 }
 
 Result<std::pair<CatalogManager, std::string>> CatalogManager::open_persistent(
-    const std::filesystem::path& directory, std::size_t buffer_pool_frames) {
+    const std::filesystem::path& directory, std::size_t buffer_pool_frames, CrashPoint crash_point) {
     if (directory.empty()) {
         return make_error(ErrorCode::InvalidArgument, "Database directory path must not be empty");
     }
@@ -303,6 +321,17 @@ Result<std::pair<CatalogManager, std::string>> CatalogManager::open_persistent(
     mgr.buffer_pool_frames_ = buffer_pool_frames;
     mgr.next_collection_id_ = root["next_collection_id"].get<std::uint64_t>();
 
+    struct ParsedCollectionSpec {
+        std::uint64_t id{0};
+        std::string name;
+        std::string rel_str;
+        std::filesystem::path rel_path;
+        std::vector<IndexMetadata> initial_indexes;
+    };
+    std::vector<ParsedCollectionSpec> specs;
+    std::unordered_map<std::uint64_t, std::filesystem::path> collection_paths;
+    std::unordered_map<std::string, bool> seen_names;
+
     for (const auto& entry : root["collections"]) {
         if (!entry.is_object() || !entry.contains("id") || !entry["id"].is_number_unsigned() ||
             !entry.contains("name") || !entry["name"].is_string() || !entry.contains("file") ||
@@ -322,7 +351,7 @@ Result<std::pair<CatalogManager, std::string>> CatalogManager::open_persistent(
             return make_error(ErrorCode::CorruptPage, "Unsafe collection file path in catalog",
                               rel_str);
         }
-        if (mgr.collections_by_name_.contains(col_name) || mgr.names_by_id_.contains(col_id)) {
+        if (seen_names.contains(col_name) || collection_paths.contains(col_id)) {
             return make_error(ErrorCode::CorruptPage, "Duplicate collection entry in catalog",
                               col_name);
         }
@@ -364,16 +393,49 @@ Result<std::pair<CatalogManager, std::string>> CatalogManager::open_persistent(
             }
         }
 
-        auto col_res = Collection::open_persistent(
-            col_id, col_name, directory / rel_path, buffer_pool_frames, std::move(initial_indexes));
+        seen_names.emplace(col_name, true);
+        collection_paths.emplace(col_id, directory / rel_path);
+        specs.push_back(ParsedCollectionSpec{
+            col_id,
+            col_name,
+            rel_str,
+            rel_path,
+            std::move(initial_indexes),
+        });
+    }
+
+    // Run crash recovery BEFORE opening any .nxdb collection files so page_count and sizes agree.
+    auto rec_res = RecoveryManager::recover(directory / kWalFilename, collection_paths, crash_point);
+    if (!rec_res.ok()) {
+        return rec_res.error();
+    }
+    const RecoveryReport recovery = rec_res.value();
+
+    auto wal_res = WalManager::open_or_create(directory / kWalFilename, recovery.max_lsn);
+    if (!wal_res.ok()) {
+        return wal_res.error();
+    }
+
+    mgr.last_recovery_report_ = recovery;
+    mgr.wal_runtime_ = std::make_shared<WalRuntime>();
+    mgr.wal_runtime_->wal = std::move(wal_res.value());
+    mgr.wal_runtime_->txn.set_wal(&(*mgr.wal_runtime_->wal), recovery.next_txn_id);
+    mgr.wal_runtime_->crash_point = crash_point;
+    mgr.wal_runtime_->enabled = true;
+
+    for (auto& spec : specs) {
+        auto col_res = Collection::open_persistent(spec.id, spec.name, directory / spec.rel_path,
+                                                   buffer_pool_frames,
+                                                   std::move(spec.initial_indexes));
         if (!col_res.ok()) {
             return col_res.error();
         }
-        mgr.collections_by_name_.emplace(col_name, std::move(col_res.value()));
-        mgr.names_by_id_.emplace(col_id, col_name);
-        mgr.relpaths_by_name_.emplace(col_name, rel_str);
-        if (col_id >= mgr.next_collection_id_) {
-            mgr.next_collection_id_ = col_id + 1ULL;
+        col_res.value()->attach_wal(mgr.wal_runtime_);
+        mgr.collections_by_name_.emplace(spec.name, std::move(col_res.value()));
+        mgr.names_by_id_.emplace(spec.id, spec.name);
+        mgr.relpaths_by_name_.emplace(spec.name, spec.rel_str);
+        if (spec.id >= mgr.next_collection_id_) {
+            mgr.next_collection_id_ = spec.id + 1ULL;
         }
     }
 
@@ -450,6 +512,10 @@ Result<Collection*> CatalogManager::create_collection(std::string_view name) {
     if (!open_) {
         return make_error(ErrorCode::DatabaseClosed, "Database is closed");
     }
+    if (wal_runtime_ != nullptr && wal_runtime_->txn.has_active_transaction()) {
+        return make_error(ErrorCode::TransactionError,
+                          "Cannot create collection while transaction is active");
+    }
     const Status valid = validate_collection_name(name);
     if (!valid.ok()) {
         return valid.error();
@@ -480,6 +546,7 @@ Result<Collection*> CatalogManager::create_collection(std::string_view name) {
 
     ++next_collection_id_;
     Collection* raw_ptr = col_res.value().get();
+    raw_ptr->attach_wal(wal_runtime_);
     raw_ptr->set_metadata_change_hook([this]() { return save_catalog_file(); });
     collections_by_name_.emplace(owned_name, std::move(col_res.value()));
     names_by_id_.emplace(id, owned_name);
@@ -559,6 +626,10 @@ Status CatalogManager::drop_collection(std::string_view name) {
     if (!open_) {
         return make_error(ErrorCode::DatabaseClosed, "Database is closed");
     }
+    if (wal_runtime_ != nullptr && wal_runtime_->txn.has_active_transaction()) {
+        return make_error(ErrorCode::TransactionError,
+                          "Cannot drop collection while transaction is active");
+    }
     const Status valid = validate_collection_name(name);
     if (!valid.ok()) {
         return valid.error();
@@ -596,6 +667,9 @@ Status CatalogManager::drop_collection(std::string_view name) {
         if (!file_to_remove.empty()) {
             std::error_code ec;
             std::filesystem::remove(file_to_remove, ec);
+        }
+        if (wal_runtime_ != nullptr && wal_runtime_->enabled) {
+            return checkpoint();
         }
     }
     return Status::success();
@@ -644,6 +718,12 @@ Status CatalogManager::close() {
         return Status::success();
     }
 
+    if (wal_runtime_ != nullptr && wal_runtime_->enabled &&
+        wal_runtime_->txn.has_active_transaction()) {
+        const TxnId open_tid = *wal_runtime_->txn.active_txn_id();
+        (void)abort_transaction(open_tid);
+    }
+
     const Status fl = flush();
     Status close_err = Status::success();
     for (auto& [name, col] : collections_by_name_) {
@@ -656,12 +736,163 @@ Status CatalogManager::close() {
     collections_by_name_.clear();
     names_by_id_.clear();
     relpaths_by_name_.clear();
+
+    if (wal_runtime_ != nullptr && wal_runtime_->wal.has_value()) {
+        const Status wfl = wal_runtime_->wal->flush();
+        if (!wfl.ok() && close_err.ok()) {
+            close_err = wfl.error();
+        }
+        const Status wcl = wal_runtime_->wal->close();
+        if (!wcl.ok() && close_err.ok()) {
+            close_err = wcl.error();
+        }
+    }
     open_ = false;
 
     if (!fl.ok()) {
         return fl.error();
     }
     return close_err;
+}
+
+Result<TxnId> CatalogManager::begin_transaction() {
+    if (!open_) {
+        return make_error(ErrorCode::DatabaseClosed, "Database is closed");
+    }
+    if (!persistent_ || wal_runtime_ == nullptr || !wal_runtime_->enabled) {
+        return make_error(ErrorCode::TransactionError,
+                          "Transactions require a persistent WAL-backed database");
+    }
+    return wal_runtime_->txn.begin();
+}
+
+Status CatalogManager::commit_transaction(TxnId txn_id) {
+    if (!open_) {
+        return make_error(ErrorCode::DatabaseClosed, "Database is closed");
+    }
+    if (!persistent_ || wal_runtime_ == nullptr || !wal_runtime_->enabled) {
+        return make_error(ErrorCode::TransactionError,
+                          "Transactions require a persistent WAL-backed database");
+    }
+    if (wal_runtime_->txn.active_txn_id() != txn_id) {
+        return make_error(ErrorCode::NoActiveTransaction, "No matching active transaction",
+                          std::to_string(txn_id));
+    }
+
+    if (wal_runtime_->crash_point == CrashPoint::AfterDataPageWriteBeforeCommit) {
+        (void)flush();
+        std::_Exit(99);
+    }
+
+    const Status cm = wal_runtime_->txn.commit(txn_id);
+    if (!cm.ok()) {
+        return cm.error();
+    }
+    if (wal_runtime_->crash_point == CrashPoint::AfterCommitRecordFlushBeforeDataFlush) {
+        std::_Exit(99);
+    }
+    return Status::success();
+}
+
+Status CatalogManager::abort_transaction(TxnId txn_id) {
+    if (!open_) {
+        return make_error(ErrorCode::DatabaseClosed, "Database is closed");
+    }
+    if (!persistent_ || wal_runtime_ == nullptr || !wal_runtime_->enabled) {
+        return make_error(ErrorCode::TransactionError,
+                          "Transactions require a persistent WAL-backed database");
+    }
+
+    auto undo_res = wal_runtime_->txn.take_undo_for_abort(txn_id);
+    if (!undo_res.ok()) {
+        return undo_res.error();
+    }
+
+    const auto& undo_pages = undo_res.value();
+    std::unordered_map<std::uint64_t, bool> touched_collections;
+    for (const TxnUndoPage& up : undo_pages) {
+        touched_collections[up.collection_id] = true;
+    }
+
+    Status first_err = Status::success();
+    for (const auto& [col_id, unused] : touched_collections) {
+        (void)unused;
+        const auto name_it = names_by_id_.find(col_id);
+        if (name_it == names_by_id_.end()) {
+            continue;
+        }
+        const auto col_it = collections_by_name_.find(name_it->second);
+        if (col_it == collections_by_name_.end()) {
+            continue;
+        }
+        const Status rb = col_it->second->rollback_pages_and_reload(undo_pages);
+        if (!rb.ok() && first_err.ok()) {
+            first_err = rb;
+        }
+    }
+
+    const Status fin = wal_runtime_->txn.finalize_abort(txn_id);
+    if (!first_err.ok()) {
+        return first_err;
+    }
+    return fin;
+}
+
+Status CatalogManager::checkpoint() {
+    if (!open_) {
+        return make_error(ErrorCode::DatabaseClosed, "Database is closed");
+    }
+    if (!persistent_ || wal_runtime_ == nullptr || !wal_runtime_->enabled ||
+        !wal_runtime_->wal.has_value()) {
+        return make_error(ErrorCode::WalError,
+                          "Checkpoints require a persistent WAL-backed database");
+    }
+    if (wal_runtime_->txn.has_active_transaction()) {
+        return make_error(ErrorCode::TransactionError,
+                          "Cannot checkpoint while a transaction is active");
+    }
+
+    const Status fl = flush();
+    if (!fl.ok()) {
+        return fl.error();
+    }
+    return wal_runtime_->wal->reset_with_checkpoint(wal_runtime_->wal->last_assigned_lsn(),
+                                                    wal_runtime_->crash_point);
+}
+
+bool CatalogManager::has_active_transaction() const noexcept {
+    return wal_runtime_ != nullptr && wal_runtime_->txn.has_active_transaction();
+}
+
+std::optional<TxnId> CatalogManager::active_transaction_id() const noexcept {
+    if (wal_runtime_ == nullptr) {
+        return std::nullopt;
+    }
+    return wal_runtime_->txn.active_txn_id();
+}
+
+void CatalogManager::set_crash_point(CrashPoint cp) noexcept {
+    if (wal_runtime_ != nullptr) {
+        wal_runtime_->crash_point = cp;
+    }
+}
+
+CrashPoint CatalogManager::crash_point() const noexcept {
+    return wal_runtime_ != nullptr ? wal_runtime_->crash_point : CrashPoint::None;
+}
+
+Lsn CatalogManager::wal_flushed_lsn() const noexcept {
+    if (wal_runtime_ == nullptr || !wal_runtime_->wal.has_value()) {
+        return 0;
+    }
+    return wal_runtime_->wal->flushed_lsn();
+}
+
+Lsn CatalogManager::wal_last_lsn() const noexcept {
+    if (wal_runtime_ == nullptr || !wal_runtime_->wal.has_value()) {
+        return 0;
+    }
+    return wal_runtime_->wal->last_assigned_lsn();
 }
 
 }  // namespace nexus

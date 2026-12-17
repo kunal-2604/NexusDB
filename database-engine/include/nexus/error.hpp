@@ -44,6 +44,11 @@ enum class ErrorCode {
     InvalidQuery,
     UnsupportedOperator,
     QueryLimitExceeded,
+    WalError,
+    CorruptWal,
+    TransactionError,
+    NoActiveTransaction,
+    TransactionAlreadyActive,
     InternalError,
 };
 
@@ -119,6 +124,16 @@ enum class ErrorCode {
             return "UNSUPPORTED_OPERATOR";
         case ErrorCode::QueryLimitExceeded:
             return "QUERY_LIMIT_EXCEEDED";
+        case ErrorCode::WalError:
+            return "WAL_ERROR";
+        case ErrorCode::CorruptWal:
+            return "CORRUPT_WAL";
+        case ErrorCode::TransactionError:
+            return "TRANSACTION_ERROR";
+        case ErrorCode::NoActiveTransaction:
+            return "NO_ACTIVE_TRANSACTION";
+        case ErrorCode::TransactionAlreadyActive:
+            return "TRANSACTION_ALREADY_ACTIVE";
         case ErrorCode::InternalError:
             return "INTERNAL_ERROR";
     }

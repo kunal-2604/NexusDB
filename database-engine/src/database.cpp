@@ -26,11 +26,13 @@ Result<Database> Database::create_at(const std::filesystem::path& directory, std
     if (!cat_res.ok()) {
         return cat_res.error();
     }
+    cat_res.value().set_crash_point(options.crash_point);
     return Database(std::move(name), std::move(cat_res.value()));
 }
 
 Result<Database> Database::open(const std::filesystem::path& directory, DatabaseOptions options) {
-    auto cat_res = CatalogManager::open_persistent(directory, options.buffer_pool_frames);
+    auto cat_res = CatalogManager::open_persistent(directory, options.buffer_pool_frames,
+                                                   options.crash_point);
     if (!cat_res.ok()) {
         return cat_res.error();
     }
@@ -112,6 +114,50 @@ Result<ExplainPlan> Database::explain_query(std::string_view query_json,
         return parsed.error();
     }
     return explain_query(parsed.value());
+}
+
+Result<TxnId> Database::begin_transaction() {
+    return catalog_.begin_transaction();
+}
+
+Status Database::commit_transaction(TxnId txn_id) {
+    return catalog_.commit_transaction(txn_id);
+}
+
+Status Database::abort_transaction(TxnId txn_id) {
+    return catalog_.abort_transaction(txn_id);
+}
+
+Status Database::checkpoint() {
+    return catalog_.checkpoint();
+}
+
+bool Database::has_active_transaction() const noexcept {
+    return catalog_.has_active_transaction();
+}
+
+std::optional<TxnId> Database::active_transaction_id() const noexcept {
+    return catalog_.active_transaction_id();
+}
+
+void Database::set_crash_point(CrashPoint cp) noexcept {
+    catalog_.set_crash_point(cp);
+}
+
+CrashPoint Database::crash_point() const noexcept {
+    return catalog_.crash_point();
+}
+
+const RecoveryReport& Database::last_recovery_report() const noexcept {
+    return catalog_.last_recovery_report();
+}
+
+Lsn Database::wal_flushed_lsn() const noexcept {
+    return catalog_.wal_flushed_lsn();
+}
+
+Lsn Database::wal_last_lsn() const noexcept {
+    return catalog_.wal_last_lsn();
 }
 
 }  // namespace nexus

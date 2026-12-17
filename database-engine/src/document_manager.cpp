@@ -3,9 +3,86 @@
 #include "disk_collection_state.hpp"
 #include "nexus/serializer.hpp"
 
+#include <cstdlib>
+
 namespace nexus {
 
 namespace {
+
+class AutoTxnScope {
+public:
+    AutoTxnScope() = default;
+    AutoTxnScope(const AutoTxnScope&) = delete;
+    AutoTxnScope& operator=(const AutoTxnScope&) = delete;
+    AutoTxnScope(AutoTxnScope&& other) noexcept
+        : runtime_(std::move(other.runtime_)),
+          collection_(other.collection_),
+          txn_id_(other.txn_id_),
+          owns_txn_(other.owns_txn_),
+          finished_(other.finished_) {
+        other.owns_txn_ = false;
+        other.finished_ = true;
+    }
+
+    ~AutoTxnScope() {
+        rollback_best_effort();
+    }
+
+    [[nodiscard]] static Result<AutoTxnScope> enter(Collection& col,
+                                                    std::shared_ptr<WalRuntime> runtime) {
+        AutoTxnScope scope;
+        scope.collection_ = &col;
+        if (runtime != nullptr && runtime->enabled && !runtime->txn.has_active_transaction()) {
+            scope.runtime_ = std::move(runtime);
+            auto tid_res = scope.runtime_->txn.begin();
+            if (!tid_res.ok()) {
+                return tid_res.error();
+            }
+            scope.txn_id_ = tid_res.value();
+            scope.owns_txn_ = true;
+        }
+        return scope;
+    }
+
+    [[nodiscard]] Status commit() {
+        if (!owns_txn_) {
+            finished_ = true;
+            return Status::success();
+        }
+        if (runtime_->crash_point == CrashPoint::AfterDataPageWriteBeforeCommit) {
+            (void)collection_->flush();
+            std::_Exit(99);
+        }
+        const Status st = runtime_->txn.commit(txn_id_);
+        if (!st.ok()) {
+            return st;
+        }
+        finished_ = true;
+        if (runtime_->crash_point == CrashPoint::AfterCommitRecordFlushBeforeDataFlush) {
+            std::_Exit(99);
+        }
+        return Status::success();
+    }
+
+private:
+    void rollback_best_effort() {
+        if (owns_txn_ && !finished_ && runtime_ != nullptr &&
+            runtime_->txn.has_active_transaction()) {
+            auto undo_res = runtime_->txn.take_undo_for_abort(txn_id_);
+            if (undo_res.ok()) {
+                (void)collection_->rollback_pages_and_reload(undo_res.value());
+                (void)runtime_->txn.finalize_abort(txn_id_);
+            }
+            finished_ = true;
+        }
+    }
+
+    std::shared_ptr<WalRuntime> runtime_;
+    Collection* collection_{nullptr};
+    TxnId txn_id_{0};
+    bool owns_txn_{false};
+    bool finished_{false};
+};
 
 RecordId make_mem_rid(std::uint64_t seq) noexcept {
     return RecordId{
@@ -105,6 +182,13 @@ Result<DocumentId> DocumentManager::insert(Collection& collection, Document docu
     if (!bytes_res.ok()) {
         return bytes_res.error();
     }
+
+    auto txn_res = AutoTxnScope::enter(collection, collection.disk_->wal_runtime);
+    if (!txn_res.ok()) {
+        return txn_res.error();
+    }
+    AutoTxnScope txn_scope = std::move(txn_res.value());
+
     auto rid_res = collection.disk_->record_manager.insert_record(bytes_res.value());
     if (!rid_res.ok()) {
         return rid_res.error();
@@ -122,6 +206,11 @@ Result<DocumentId> DocumentManager::insert(Collection& collection, Document docu
         (void)collection.disk_->index_manager.primary().remove_doc_id(id);
         (void)collection.disk_->record_manager.delete_record(rid);
         return sec_st.error();
+    }
+
+    const Status cm = txn_scope.commit();
+    if (!cm.ok()) {
+        return cm.error();
     }
     return id;
 }
@@ -240,6 +329,12 @@ Status DocumentManager::update_by_id(Collection& collection, const DocumentId& i
         return new_bytes.error();
     }
 
+    auto txn_res = AutoTxnScope::enter(collection, collection.disk_->wal_runtime);
+    if (!txn_res.ok()) {
+        return txn_res.error();
+    }
+    AutoTxnScope txn_scope = std::move(txn_res.value());
+
     auto new_rid_res = collection.disk_->record_manager.replace_record(old_rid, new_bytes.value());
     if (!new_rid_res.ok()) {
         return new_rid_res.error();
@@ -250,8 +345,12 @@ Status DocumentManager::update_by_id(Collection& collection, const DocumentId& i
     if (!pk_st.ok()) {
         return pk_st.error();
     }
-    return collection.disk_->index_manager.on_update(old_doc.json(), old_rid, updated.json(),
-                                                     new_rid);
+    const Status idx_st =
+        collection.disk_->index_manager.on_update(old_doc.json(), old_rid, updated.json(), new_rid);
+    if (!idx_st.ok()) {
+        return idx_st.error();
+    }
+    return txn_scope.commit();
 }
 
 Status DocumentManager::update_by_id(Collection& collection, const DocumentId& id,
@@ -298,13 +397,19 @@ Status DocumentManager::delete_by_id(Collection& collection, const DocumentId& i
         return doc_res.error();
     }
 
+    auto txn_res = AutoTxnScope::enter(collection, collection.disk_->wal_runtime);
+    if (!txn_res.ok()) {
+        return txn_res.error();
+    }
+    AutoTxnScope txn_scope = std::move(txn_res.value());
+
     const Status del_st = collection.disk_->record_manager.delete_record(rid);
     if (!del_st.ok()) {
         return del_st.error();
     }
     (void)collection.disk_->index_manager.primary().remove_doc_id(id);
     collection.disk_->index_manager.on_delete(doc_res.value().json(), rid);
-    return Status::success();
+    return txn_scope.commit();
 }
 
 }  // namespace nexus

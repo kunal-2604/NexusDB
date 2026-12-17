@@ -3,9 +3,12 @@
 #include "nexus/catalog_manager.hpp"
 #include "nexus/error.hpp"
 #include "nexus/query.hpp"
+#include "nexus/recovery_manager.hpp"
+#include "nexus/wal.hpp"
 
 #include <cstddef>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -15,6 +18,7 @@ namespace nexus {
 struct DatabaseOptions {
     std::size_t buffer_pool_frames{Collection::kDefaultBufferPoolFrames};
     bool overwrite{false};
+    CrashPoint crash_point{CrashPoint::None};
 };
 
 /// Top-level database coordinator supporting Phase 01 in-memory mode and Phase 04 disk mode.
@@ -84,6 +88,20 @@ public:
     [[nodiscard]] Result<ExplainPlan> explain_query(const QueryRequest& request) const;
     [[nodiscard]] Result<ExplainPlan> explain_query(std::string_view query_json,
                                                     const QueryLimits& limits = {}) const;
+
+    // Phase 07: Transactions, WAL, recovery, and checkpoints
+    [[nodiscard]] Result<TxnId> begin_transaction();
+    [[nodiscard]] Status commit_transaction(TxnId txn_id);
+    [[nodiscard]] Status abort_transaction(TxnId txn_id);
+    [[nodiscard]] Status checkpoint();
+
+    [[nodiscard]] bool has_active_transaction() const noexcept;
+    [[nodiscard]] std::optional<TxnId> active_transaction_id() const noexcept;
+    void set_crash_point(CrashPoint cp) noexcept;
+    [[nodiscard]] CrashPoint crash_point() const noexcept;
+    [[nodiscard]] const RecoveryReport& last_recovery_report() const noexcept;
+    [[nodiscard]] Lsn wal_flushed_lsn() const noexcept;
+    [[nodiscard]] Lsn wal_last_lsn() const noexcept;
 
 private:
     Database(std::string name, CatalogManager catalog)

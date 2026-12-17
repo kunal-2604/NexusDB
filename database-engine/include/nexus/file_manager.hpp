@@ -70,6 +70,9 @@ public:
     /// Updates and persists the FileHeader on reserved Page 0.
     [[nodiscard]] Status write_file_header(const FileHeader& updated_header);
 
+    /// Truncates the file back to `new_page_count` pages (for transaction abort undo).
+    [[nodiscard]] Status truncate_to_pages(std::uint64_t new_page_count);
+
     /// Flushes OS buffers to durable storage.
     [[nodiscard]] Status sync();
 

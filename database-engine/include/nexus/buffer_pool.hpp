@@ -3,10 +3,12 @@
 #include "nexus/error.hpp"
 #include "nexus/file_manager.hpp"
 #include "nexus/storage_types.hpp"
+#include "nexus/transaction_manager.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -85,6 +87,17 @@ public:
     [[nodiscard]] Status flush_page(PageId page_id);
     [[nodiscard]] Status flush_all();
 
+    void set_wal(std::shared_ptr<WalRuntime> runtime) noexcept {
+        wal_runtime_ = std::move(runtime);
+    }
+
+    /// Restores a page's before-image into both cache and disk during transaction abort.
+    [[nodiscard]] Status overwrite_page_for_undo(PageId page_id,
+                                                 std::span<const std::uint8_t, kPageSize> bytes);
+
+    /// Removes a page from cache when truncated on abort.
+    void discard_page(PageId page_id) noexcept;
+
     [[nodiscard]] std::size_t pool_size() const noexcept {
         return frames_.size();
     }
@@ -112,8 +125,11 @@ private:
     BufferPool(FileManager* file_manager, std::size_t num_frames);
 
     [[nodiscard]] std::optional<std::size_t> select_victim_frame() const noexcept;
+    [[nodiscard]] Status enforce_wal_before_write(
+        std::span<const std::uint8_t, kPageSize> page_bytes);
 
     FileManager* file_manager_{nullptr};
+    std::shared_ptr<WalRuntime> wal_runtime_;
     std::vector<Frame> frames_;
     std::unordered_map<PageId, std::size_t> page_table_;
     std::uint64_t access_tick_{0};
