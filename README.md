@@ -87,4 +87,8 @@ Or run the helper scripts:
 
 NEXUS DB is implemented sequentially from Phase 00 to Phase 12. Each phase is test-gated and verified with a completion report in `docs/milestones/`.
 
-- **Current Milestone:** Phase 00 — Engineering Foundation (no database storage, CRUD, query, or AI logic implemented yet).
+- **Current Milestone:** Phase 04 — Durable Document CRUD (disk-backed collections, `catalog.nxcat` persistence, `Serializer`, `_id -> RID` map rebuild on reopen, and consistency checks; WAL crash recovery arrives in Phase 07).
+- **Logical Core API & Error Semantics:** [logical-database-core.md](docs/api/logical-database-core.md)
+- **Storage Format v1 Specification:** [v1.md](docs/storage-format/v1.md)
+- **Persistent Storage Engine Docs:** [persistent-storage-engine.md](docs/api/persistent-storage-engine.md)
+- **Durable Document CRUD Docs:** [durable-document-crud.md](docs/api/durable-document-crud.md)

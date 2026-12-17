@@ -20,6 +20,27 @@ enum class ErrorCode {
     InvalidCollectionName,
     CollectionAlreadyExists,
     CollectionNotFound,
+    InvalidMagic,
+    UnsupportedFormatVersion,
+    ChecksumMismatch,
+    CorruptPage,
+    PageFull,
+    RecordTooLarge,
+    RecordNotFound,
+    StaleRecordId,
+    IoError,
+    FileNotFound,
+    FileAlreadyExists,
+    InvalidPageId,
+    BufferPoolFull,
+    PagePinned,
+    CorruptRecord,
+    DatabaseClosed,
+    IndexAlreadyExists,
+    IndexNotFound,
+    UnsupportedIndexKeyType,
+    DuplicateKey,
+    InvalidIndexDefinition,
     InternalError,
 };
 
@@ -47,6 +68,48 @@ enum class ErrorCode {
             return "COLLECTION_ALREADY_EXISTS";
         case ErrorCode::CollectionNotFound:
             return "COLLECTION_NOT_FOUND";
+        case ErrorCode::InvalidMagic:
+            return "INVALID_MAGIC";
+        case ErrorCode::UnsupportedFormatVersion:
+            return "UNSUPPORTED_FORMAT_VERSION";
+        case ErrorCode::ChecksumMismatch:
+            return "CHECKSUM_MISMATCH";
+        case ErrorCode::CorruptPage:
+            return "CORRUPT_PAGE";
+        case ErrorCode::PageFull:
+            return "PAGE_FULL";
+        case ErrorCode::RecordTooLarge:
+            return "RECORD_TOO_LARGE";
+        case ErrorCode::RecordNotFound:
+            return "RECORD_NOT_FOUND";
+        case ErrorCode::StaleRecordId:
+            return "STALE_RECORD_ID";
+        case ErrorCode::IoError:
+            return "IO_ERROR";
+        case ErrorCode::FileNotFound:
+            return "FILE_NOT_FOUND";
+        case ErrorCode::FileAlreadyExists:
+            return "FILE_ALREADY_EXISTS";
+        case ErrorCode::InvalidPageId:
+            return "INVALID_PAGE_ID";
+        case ErrorCode::BufferPoolFull:
+            return "BUFFER_POOL_FULL";
+        case ErrorCode::PagePinned:
+            return "PAGE_PINNED";
+        case ErrorCode::CorruptRecord:
+            return "CORRUPT_RECORD";
+        case ErrorCode::DatabaseClosed:
+            return "DATABASE_CLOSED";
+        case ErrorCode::IndexAlreadyExists:
+            return "INDEX_ALREADY_EXISTS";
+        case ErrorCode::IndexNotFound:
+            return "INDEX_NOT_FOUND";
+        case ErrorCode::UnsupportedIndexKeyType:
+            return "UNSUPPORTED_INDEX_KEY_TYPE";
+        case ErrorCode::DuplicateKey:
+            return "DUPLICATE_KEY";
+        case ErrorCode::InvalidIndexDefinition:
+            return "INVALID_INDEX_DEFINITION";
         case ErrorCode::InternalError:
             return "INTERNAL_ERROR";
     }
