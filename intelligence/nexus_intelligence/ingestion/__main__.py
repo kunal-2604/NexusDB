@@ -1,4 +1,4 @@
-"""CLI entry point for NEXUS DB autonomous data ingestion."""
+"""CLI entry point for NexusDB autonomous data ingestion."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from nexus_intelligence.ingestion.models import IdempotencyPolicy, SourceType
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="nexus-ingest", description="NEXUS DB Ingestion CLI")
+    parser = argparse.ArgumentParser(prog="nexus-ingest", description="NexusDB Ingestion CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
     def add_common_source(p: argparse.ArgumentParser) -> None:

@@ -1,4 +1,4 @@
-"""CLI interface for NEXUS DB AI natural-language querying and schema analysis (Groq)."""
+"""CLI interface for NexusDB AI natural-language querying and schema analysis (Groq)."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ def _add_groq_args(p: argparse.ArgumentParser) -> None:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="nexus-ai", description="NEXUS DB AI Layer CLI (Groq)")
+    parser = argparse.ArgumentParser(prog="nexus-ai", description="NexusDB AI Layer CLI (Groq)")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_ask = sub.add_parser("ask", help="Translate NL question to validated structured query")

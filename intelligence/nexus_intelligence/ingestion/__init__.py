@@ -1,4 +1,4 @@
-"""NEXUS DB Autonomous Data Ingestion package (Phase 09)."""
+"""NexusDB Autonomous Data Ingestion package (Phase 09)."""
 
 from nexus_intelligence.ingestion.adapters import (
     CsvAdapter,

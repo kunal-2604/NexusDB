@@ -49,6 +49,7 @@ add_library(nexus_engine_core STATIC
     src/file_header.cpp
     src/file_manager.cpp
     src/hash_index.cpp
+    src/http_server.cpp
     src/index_key.cpp
     src/index_manager.cpp
     src/page_allocator.cpp
@@ -61,6 +62,8 @@ add_library(nexus_engine_core STATIC
     src/recovery_manager.cpp
     src/schema.cpp
     src/serializer.cpp
+    src/server_engine.cpp
+    src/sha256.cpp
     src/slotted_page.cpp
     src/transaction_manager.cpp
     src/wal.cpp
@@ -73,8 +76,18 @@ target_link_libraries(
         nlohmann_json::nlohmann_json
 )
 
+if(WIN32)
+    target_link_libraries(nexus_engine_core PUBLIC ws2_32)
+endif()
+
 add_executable(nexus_db
     src/main.cpp
 )
 
 target_link_libraries(nexus_db PRIVATE nexus_engine_core)
+
+add_executable(nexus_server
+    src/server_main.cpp
+)
+
+target_link_libraries(nexus_server PRIVATE nexus_engine_core)

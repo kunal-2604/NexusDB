@@ -13,7 +13,7 @@ from nexus_intelligence.ingestion.engine_client import resolve_nexus_db_binary
 PROMPT_VERSION = "nexus-ai-v1.0"
 
 SYSTEM_QUERY_POLICY = (
-    "You are a structured query planner for NEXUS DB. Return ONLY one valid JSON object.\n"
+    "You are a structured query planner for NexusDB. Return ONLY one valid JSON object.\n"
     "Required JSON shape:\n"
     "{\n"
     '  "collection": "<exact collection name from SCHEMA_CONTEXT>",\n'
@@ -36,7 +36,7 @@ SYSTEM_QUERY_POLICY = (
 )
 
 SYSTEM_SCHEMA_POLICY = (
-    "You are a schema intelligence assistant for NEXUS DB. Return ONLY one JSON object.\n"
+    "You are a schema intelligence assistant for NexusDB. Return ONLY one JSON object.\n"
     'Return JSON key "mapping_proposals": an array of objects with keys '
     '"source_field", "target_field", "confidence", "reasoning", "evidence_refs".\n'
     "Propose field mappings only for abbreviated/unclear fields grounded in the supplied schema.\n"

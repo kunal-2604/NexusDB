@@ -1,4 +1,4 @@
-"""NEXUS DB AI Intelligence Layer (Phase 10)."""
+"""NexusDB AI Intelligence Layer (Phase 10)."""
 
 from nexus_intelligence.ai.context_builder import PROMPT_VERSION, SchemaContextBuilder
 from nexus_intelligence.ai.models import (
