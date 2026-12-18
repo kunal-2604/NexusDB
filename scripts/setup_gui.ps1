@@ -1,4 +1,4 @@
-﻿param(
+param(
     [switch]$Silent,
     [ValidateSet("Full", "StudioOnly")]
     [string]$Mode = "Full",
