@@ -47,13 +47,43 @@ function Invoke-PayloadInstall {
         $StudioDir = Join-Path $TargetDir "studio"
         New-Item -ItemType Directory -Force -Path $BinDir, $LibDir, $StudioDir | Out-Null
 
-        Copy-Item -Force (Join-Path $ExtractDir "bin\*") $BinDir
-        if (Test-Path (Join-Path $LibDir "nexus_intelligence")) {
-            Remove-Item -Recurse -Force (Join-Path $LibDir "nexus_intelligence")
+        # Stop any active NexusDB services before replacing binaries or runtime files
+        $prevNexus = Join-Path $BinDir "nexus.cmd"
+        if (Test-Path $prevNexus) {
+            try { & cmd /c "`"$prevNexus`" stop" 2>$null | Out-Null } catch { }
         }
-        Copy-Item -Recurse -Force (Join-Path $ExtractDir "lib\nexus_intelligence") (Join-Path $LibDir "nexus_intelligence")
-        Get-ChildItem -Force $StudioDir | Remove-Item -Recurse -Force
-        Copy-Item -Recurse -Force (Join-Path $ExtractDir "studio\*") $StudioDir
+        Get-Process -ErrorAction SilentlyContinue | Where-Object {
+            $_.ProcessName -in @("nexus_server", "nexus_db", "nexus_bench") -or
+            ($_.Path -and $_.Path.StartsWith($TargetDir, [System.StringComparison]::OrdinalIgnoreCase))
+        } | Stop-Process -Force -ErrorAction SilentlyContinue
+        try {
+            Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" -ErrorAction SilentlyContinue | Where-Object {
+                $_.CommandLine -and ($_.CommandLine -match 'nexus_intelligence\.(studio|server)')
+            } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        } catch { }
+        Start-Sleep -Milliseconds 300
+
+        function Invoke-WithRetry([scriptblock]$Action) {
+            for ($attempt = 0; $attempt -lt 12; $attempt++) {
+                try {
+                    & $Action
+                    return
+                } catch {
+                    if ($attempt -eq 11) { throw }
+                    Start-Sleep -Milliseconds 300
+                }
+            }
+        }
+
+        Invoke-WithRetry { Copy-Item -Force (Join-Path $ExtractDir "bin\*") $BinDir }
+        if (Test-Path (Join-Path $LibDir "nexus_intelligence")) {
+            Invoke-WithRetry { Remove-Item -Recurse -Force (Join-Path $LibDir "nexus_intelligence") }
+        }
+        Invoke-WithRetry { Copy-Item -Recurse -Force (Join-Path $ExtractDir "lib\nexus_intelligence") (Join-Path $LibDir "nexus_intelligence") }
+        Invoke-WithRetry {
+            Get-ChildItem -Force $StudioDir | Remove-Item -Recurse -Force
+            Copy-Item -Recurse -Force (Join-Path $ExtractDir "studio\*") $StudioDir
+        }
 
         $NexusCmd = @"
 @echo off

@@ -78,10 +78,37 @@ $StudioDir = Join-Path $InstallDir "studio"
 Write-Host "[3/4] Copying binaries, runtime, and Studio assets..." -ForegroundColor Yellow
 New-Item -ItemType Directory -Force -Path $BinDir, $LibDir, $StudioDir | Out-Null
 
+$prevNexus = Join-Path $BinDir "nexus.cmd"
+if (Test-Path $prevNexus) {
+    try { & cmd /c "`"$prevNexus`" stop" 2>$null | Out-Null } catch { }
+}
+Get-Process -ErrorAction SilentlyContinue | Where-Object {
+    $_.ProcessName -in @("nexus_server", "nexus_db", "nexus_bench") -or
+    ($_.Path -and $_.Path.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase))
+} | Stop-Process -Force -ErrorAction SilentlyContinue
+try {
+    Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" -ErrorAction SilentlyContinue | Where-Object {
+        $_.CommandLine -and ($_.CommandLine -match 'nexus_intelligence\.(studio|server)')
+    } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+} catch { }
+Start-Sleep -Milliseconds 300
+
+function Invoke-WithRetry([scriptblock]$Action) {
+    for ($attempt = 0; $attempt -lt 12; $attempt++) {
+        try {
+            & $Action
+            return
+        } catch {
+            if ($attempt -eq 11) { throw }
+            Start-Sleep -Milliseconds 300
+        }
+    }
+}
+
 foreach ($exeName in @("nexus_db", "nexus_server", "nexus_bench")) {
     $src = Find-Binary $exeName
     if ($src) {
-        Copy-Item -Force $src (Join-Path $BinDir "$exeName.exe")
+        Invoke-WithRetry { Copy-Item -Force $src (Join-Path $BinDir "$exeName.exe") }
     } elseif ($exeName -ne "nexus_bench") {
         throw "Required binary '$exeName.exe' not found."
     }
@@ -89,13 +116,15 @@ foreach ($exeName in @("nexus_db", "nexus_server", "nexus_bench")) {
 
 $PkgSrc = if ($PayloadDir -ne "") { Join-Path $PayloadDir "lib\nexus_intelligence" } else { Join-Path $RepoRoot "intelligence\nexus_intelligence" }
 $PkgDest = Join-Path $LibDir "nexus_intelligence"
-if (Test-Path $PkgDest) { Remove-Item -Recurse -Force $PkgDest }
-Copy-Item -Recurse -Force $PkgSrc $PkgDest
+if (Test-Path $PkgDest) { Invoke-WithRetry { Remove-Item -Recurse -Force $PkgDest } }
+Invoke-WithRetry { Copy-Item -Recurse -Force $PkgSrc $PkgDest }
 
 $DashSrc = if ($PayloadDir -ne "") { Join-Path $PayloadDir "studio" } else { Join-Path $RepoRoot "dashboard\dist" }
 if (Test-Path $DashSrc) {
-    Get-ChildItem -Force $StudioDir | Remove-Item -Recurse -Force
-    Copy-Item -Recurse -Force (Join-Path $DashSrc "*") $StudioDir
+    Invoke-WithRetry {
+        Get-ChildItem -Force $StudioDir | Remove-Item -Recurse -Force
+        Copy-Item -Recurse -Force (Join-Path $DashSrc "*") $StudioDir
+    }
 }
 
 $NexusCmd = @"
