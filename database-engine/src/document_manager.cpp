@@ -3,6 +3,8 @@
 #include "disk_collection_state.hpp"
 #include "nexus/serializer.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 
 namespace nexus {

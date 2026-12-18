@@ -6,8 +6,10 @@
 #include "nexus/slotted_page.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <map>
 #include <set>
+#include <span>
 #include <tuple>
 #include <unordered_set>
 

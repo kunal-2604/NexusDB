@@ -2,7 +2,10 @@
 
 #include "nexus/query_evaluator.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <set>
 #include <tuple>
 #include <vector>

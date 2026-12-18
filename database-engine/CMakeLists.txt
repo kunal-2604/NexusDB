@@ -4,6 +4,7 @@ if(NOT nlohmann_json_FOUND)
     include(FetchContent)
     set(JSON_BuildTests OFF CACHE INTERNAL "")
     set(JSON_Install OFF CACHE INTERNAL "")
+    set(JSON_SystemInclude ON CACHE INTERNAL "")
 
     FetchContent_Declare(
         nlohmann_json
@@ -11,6 +12,8 @@ if(NOT nlohmann_json_FOUND)
     )
     FetchContent_MakeAvailable(nlohmann_json)
 endif()
+
+find_package(Threads REQUIRED)
 
 add_library(nexus_engine_meta STATIC
     src/version.cpp
@@ -75,6 +78,7 @@ target_link_libraries(
     PUBLIC
         nexus_engine_meta
         nlohmann_json::nlohmann_json
+        Threads::Threads
 )
 
 if(WIN32)
@@ -99,8 +103,10 @@ add_executable(nexus_bench
 
 target_link_libraries(nexus_bench PRIVATE nexus_engine_core)
 
-add_executable(nexus_setup_stub
-    src/setup_stub.cpp
-)
+if(WIN32)
+    add_executable(nexus_setup_stub
+        src/setup_stub.cpp
+    )
 
-target_link_libraries(nexus_setup_stub PRIVATE nexus_compiler_options)
+    target_link_libraries(nexus_setup_stub PRIVATE nexus_compiler_options)
+endif()

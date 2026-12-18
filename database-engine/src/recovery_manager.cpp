@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <set>
+#include <span>
 #include <unordered_set>
 #include <vector>
 

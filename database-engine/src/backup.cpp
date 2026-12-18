@@ -4,6 +4,7 @@
 #include "nexus/version.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <ctime>
 #include <fstream>

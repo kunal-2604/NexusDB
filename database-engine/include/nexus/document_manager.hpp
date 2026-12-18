@@ -2,6 +2,8 @@
 
 #include "nexus/collection.hpp"
 
+#include <cstddef>
+
 namespace nexus {
 
 /// Enforces logical document CRUD semantics and ID uniqueness across memory or disk storage.

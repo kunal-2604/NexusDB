@@ -4,6 +4,8 @@
 #include "nexus/index_manager.hpp"
 
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <set>
 #include <string>
 

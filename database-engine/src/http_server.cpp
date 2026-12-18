@@ -97,7 +97,7 @@ bool send_all(NativeSocket s, std::string_view data) noexcept {
     std::size_t sent = 0;
     while (sent < data.size()) {
         const int chunk = static_cast<int>((std::min)(data.size() - sent, std::size_t{65536}));
-        const int rc = ::send(s, data.data() + sent, chunk, 0);
+        const auto rc = ::send(s, data.data() + sent, chunk, 0);
         if (rc <= 0) {
             return false;
         }
@@ -285,7 +285,7 @@ void HttpServer::handle_client(std::uintptr_t raw_sock, std::string remote_addr)
 
     char chunk[4096]{};
     while (header_end == std::string::npos) {
-        const int n = ::recv(sock, chunk, sizeof(chunk), 0);
+        const auto n = ::recv(sock, chunk, sizeof(chunk), 0);
         if (n <= 0) {
             close_native_socket(sock);
             return;
@@ -383,7 +383,7 @@ void HttpServer::handle_client(std::uintptr_t raw_sock, std::string remote_addr)
     }
 
     while (body_part.size() < content_length) {
-        const int n = ::recv(sock, chunk, sizeof(chunk), 0);
+        const auto n = ::recv(sock, chunk, sizeof(chunk), 0);
         if (n <= 0) {
             const HttpResponse err = HttpResponse::json(
                 408, "Request Timeout",

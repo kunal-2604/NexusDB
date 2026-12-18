@@ -5,6 +5,7 @@
 #include "nexus/index.hpp"
 #include "nexus/storage_types.hpp"
 
+#include <cstddef>
 #include <optional>
 #include <unordered_map>
 #include <vector>
