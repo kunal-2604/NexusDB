@@ -16,6 +16,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="nexus-gateway", description="NexusDB HTTP API Gateway")
     parser.add_argument("--engine-url", default="http://127.0.0.1:8080")
     parser.add_argument("--jobs-dir", required=True, help="Directory for persisted job reports")
+    parser.add_argument("--semantic-dir", default="", help="Directory for semantic vector indexes")
+    parser.add_argument(
+        "--dashboard-dir",
+        default="",
+        help="Optional static React/TypeScript build directory (dashboard/dist)",
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--max-request-bytes", type=int, default=4 * 1024 * 1024)
@@ -30,6 +36,8 @@ def main(argv: list[str] | None = None) -> int:
     gw = NexusApiGateway(
         engine_url=args.engine_url,
         jobs_dir=Path(args.jobs_dir),
+        semantic_dir=Path(args.semantic_dir) if args.semantic_dir else None,
+        dashboard_dir=Path(args.dashboard_dir) if args.dashboard_dir else None,
         host=args.host,
         port=args.port,
         max_request_bytes=args.max_request_bytes,

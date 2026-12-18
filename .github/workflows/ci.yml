@@ -58,7 +58,32 @@ jobs:
           python -m pip install --no-build-isolation --no-deps -e intelligence
 
       - name: Lint with ruff
-        run: python -m ruff check intelligence
+        run: python -m ruff check intelligence benchmarks
 
       - name: Check formatting with ruff
-        run: python -m ruff format --check intelligence
+        run: python -m ruff format --check intelligence benchmarks
+
+  dashboard-frontend:
+    name: React + TypeScript Dashboard (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dashboard dependencies
+        working-directory: dashboard
+        run: npm ci
+
+      - name: Typecheck and build dashboard
+        working-directory: dashboard
+        run: npm run build

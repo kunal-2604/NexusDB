@@ -1,5 +1,6 @@
 #include "nexus/server_engine.hpp"
 
+#include "nexus/backup.hpp"
 #include "nexus/query_parser.hpp"
 #include "nexus/sha256.hpp"
 #include "nexus/version.hpp"
@@ -383,6 +384,7 @@ nlohmann::json ServerEngine::build_openapi_spec() {
         {"paths",
          {
              {"/v1/health", {{"get", {{"summary", "Health probe"}}}}},
+             {"/v1/auth/me", {{"get", {{"summary", "Inspect authenticated principal & role"}}}}},
              {"/v1/openapi.json", {{"get", {{"summary", "OpenAPI 3.0 contract"}}}}},
              {"/v1/databases",
               {{"get", {{"summary", "List databases"}}},
@@ -415,6 +417,10 @@ nlohmann::json ServerEngine::build_openapi_spec() {
               {{"get", {{"summary", "Get schema drift events"}}}}},
              {"/v1/databases/{db}/checkpoint",
               {{"post", {{"summary", "Compact WAL with checkpoint (admin)"}}}}},
+             {"/v1/databases/{db}/metrics",
+              {{"get", {{"summary", "Inspect real database and collection storage metrics"}}}}},
+             {"/v1/databases/{db}/backup",
+              {{"post", {{"summary", "Create verified consistent backup snapshot (admin)"}}}}},
          }},
     };
 }
@@ -442,6 +448,32 @@ HttpResponse ServerEngine::handle(const HttpRequest& req) {
         emit_audit(cred.principal_id, req.method, req.path, 429, "rate_limited");
         return make_api_error(429, "Too Many Requests", "RATE_LIMIT_EXCEEDED",
                               "Request rate limit exceeded");
+    }
+
+    if (req.path == "/v1/auth/me" && req.method == "GET") {
+        std::string role_name = "reader";
+        if (cred.role == PrincipalRole::Admin) {
+            role_name = "admin";
+        } else if (cred.role == PrincipalRole::Writer) {
+            role_name = "writer";
+        }
+        nlohmann::json dbs = nlohmann::json::array();
+        for (const auto& d : cred.allowed_databases) {
+            dbs.push_back(d);
+        }
+        nlohmann::json cols = nlohmann::json::array();
+        for (const auto& c : cred.allowed_collections) {
+            cols.push_back(c);
+        }
+        return HttpResponse::json(200, "OK",
+                                  nlohmann::json{
+                                      {"principal_id", cred.principal_id},
+                                      {"role", role_name},
+                                      {"auth_enabled", config_.auth_enabled},
+                                      {"allowed_databases", std::move(dbs)},
+                                      {"allowed_collections", std::move(cols)},
+                                  }
+                                      .dump());
     }
 
     auto segs_res = split_path_segments(req.path);
@@ -553,6 +585,153 @@ HttpResponse ServerEngine::handle(const HttpRequest& req) {
         return HttpResponse::json(
             200, "OK",
             nlohmann::json{{"flushed_lsn", managed->db->wal_flushed_lsn()}}.dump());
+    }
+
+    // GET /v1/databases/{db}/metrics
+    if (segs.size() == 4 && segs[3] == "metrics" && req.method == "GET") {
+        std::lock_guard<std::mutex> rd(managed->db_mutex);
+        nlohmann::json col_metrics = nlohmann::json::array();
+        std::size_t total_docs = 0;
+        std::size_t total_indexes = 0;
+        std::uint64_t total_reads = 0;
+        std::uint64_t total_writes = 0;
+        std::uint64_t total_hits = 0;
+        std::uint64_t total_misses = 0;
+
+        for (const auto& cname : managed->db->list_collections()) {
+            if (!principal_allows_scope(cred, db_name, cname)) {
+                continue;
+            }
+            auto col_res = managed->db->collection(cname);
+            if (!col_res.ok()) {
+                continue;
+            }
+            const Collection* col = col_res.value();
+            const std::size_t docs = col->size();
+            const auto idxs = col->list_indexes();
+            total_docs += docs;
+            total_indexes += idxs.size();
+
+            nlohmann::json storage_json = nullptr;
+            const auto st_opt = col->storage_stats();
+            if (st_opt.has_value()) {
+                total_reads += st_opt->page_reads;
+                total_writes += st_opt->page_writes;
+                total_hits += st_opt->cache_hits;
+                total_misses += st_opt->cache_misses;
+                const std::uint64_t lookups = st_opt->cache_hits + st_opt->cache_misses;
+                const double ratio =
+                    (lookups > 0)
+                        ? static_cast<double>(st_opt->cache_hits) / static_cast<double>(lookups)
+                        : 0.0;
+                storage_json = {
+                    {"page_reads", st_opt->page_reads},
+                    {"page_writes", st_opt->page_writes},
+                    {"cache_hits", st_opt->cache_hits},
+                    {"cache_misses", st_opt->cache_misses},
+                    {"cache_hit_ratio", ratio},
+                };
+            }
+            nlohmann::json idx_arr = nlohmann::json::array();
+            for (const auto& idx : idxs) {
+                idx_arr.push_back({
+                    {"name", idx.name},
+                    {"field_path", idx.field_path},
+                    {"type", std::string(to_string(idx.type))},
+                    {"unique", idx.unique},
+                });
+            }
+            col_metrics.push_back({
+                {"collection", cname},
+                {"document_count", docs},
+                {"index_count", idxs.size()},
+                {"indexes", std::move(idx_arr)},
+                {"schema_version", col->observed_schema().schema_version},
+                {"validation_mode", std::string(to_string(col->validation_mode()))},
+                {"drift_event_count", col->drift_events().size()},
+                {"storage_stats", std::move(storage_json)},
+            });
+        }
+
+        const auto& rec = managed->db->last_recovery_report();
+        const std::uint64_t all_lookups = total_hits + total_misses;
+        const double hit_ratio =
+            (all_lookups > 0)
+                ? static_cast<double>(total_hits) / static_cast<double>(all_lookups)
+                : 0.0;
+        nlohmann::json out = {
+            {"database", db_name},
+            {"persistent", managed->db->is_persistent()},
+            {"collection_count", col_metrics.size()},
+            {"total_documents", total_docs},
+            {"total_indexes", total_indexes},
+            {"wal",
+             {
+                 {"flushed_lsn", managed->db->wal_flushed_lsn()},
+                 {"last_lsn", managed->db->wal_last_lsn()},
+                 {"active_transaction", managed->db->has_active_transaction()},
+             }},
+            {"buffer_pool",
+             {
+                 {"page_reads", total_reads},
+                 {"page_writes", total_writes},
+                 {"cache_hits", total_hits},
+                 {"cache_misses", total_misses},
+                 {"cache_hit_ratio", hit_ratio},
+             }},
+            {"recovery",
+             {
+                 {"wal_existed", rec.wal_existed},
+                 {"committed_txns", rec.committed_txns},
+                 {"aborted_txns", rec.aborted_txns},
+                 {"redo_pages_applied", rec.redo_pages_applied},
+                 {"undo_pages_applied", rec.undo_pages_applied},
+             }},
+            {"collections", std::move(col_metrics)},
+        };
+        return HttpResponse::json(200, "OK", out.dump());
+    }
+
+    // POST /v1/databases/{db}/backup
+    if (segs.size() == 4 && segs[3] == "backup" && req.method == "POST") {
+        if (!role_allows(cred.role, PrincipalRole::Admin)) {
+            emit_audit(cred.principal_id, req.method, req.path, 403, "forbidden");
+            return make_api_error(403, "Forbidden", "FORBIDDEN",
+                                  "Admin role required for database backup");
+        }
+        std::string snap_name = "backup_" + utc_now_iso();
+        std::replace(snap_name.begin(), snap_name.end(), ':', '-');
+        if (!req.body.empty()) {
+            auto body_res = parse_json_body();
+            if (!body_res.ok()) {
+                return map_error_response(body_res.error());
+            }
+            if (body_res.value().contains("name")) {
+                if (!body_res.value()["name"].is_string()) {
+                    return make_api_error(400, "Bad Request", "INVALID_ARGUMENT",
+                                          "'name' must be a string");
+                }
+                snap_name = body_res.value()["name"].get<std::string>();
+            }
+        }
+        const Status id_st = validate_identifier(snap_name, "Backup", ErrorCode::InvalidArgument);
+        if (!id_st.ok()) {
+            return map_error_response(id_st.error());
+        }
+        const std::filesystem::path backup_dir =
+            config_.data_dir / "_backups" / db_name / snap_name;
+        std::lock_guard<std::mutex> wr(managed->db_mutex);
+        auto b_res = create_database_backup(*managed->db, backup_dir);
+        if (!b_res.ok()) {
+            return map_error_response(b_res.error());
+        }
+        emit_audit(cred.principal_id, req.method, req.path, 201, "backup:" + snap_name);
+        nlohmann::json out = {
+            {"database", db_name},
+            {"backup_name", snap_name},
+            {"manifest", b_res.value().to_json()},
+        };
+        return HttpResponse::json(201, "Created", out.dump());
     }
 
     // Route: /v1/databases/{db}/collections

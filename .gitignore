@@ -2,6 +2,8 @@
 build/
 cmake-build-*/
 out/
+node_modules/
+dashboard/dist/
 *.exe
 *.obj
 *.o
@@ -44,6 +46,7 @@ docs/
 data/
 tmp/
 ingestion_jobs/
+semantic_indexes/
 my_*_db/
 
 # Secrets & local environment

@@ -1,3 +1,4 @@
+#include "nexus/backup.hpp"
 #include "nexus/database.hpp"
 #include "nexus/version.hpp"
 
@@ -48,6 +49,8 @@ void print_usage() {
         << "  nexus_db --db <dir> batch-insert <col> <jsonl_path> [--idempotency <skip|fail>]\n"
         << "  nexus_db --db <dir> checkpoint\n"
         << "  nexus_db --db <dir> wal-status\n"
+        << "  nexus_db --db <dir> backup <backup_dir>\n"
+        << "  nexus_db --db <dir> restore <backup_dir> [--overwrite]\n"
         << "  nexus_db --db <dir> [--quiet] repl [db_name]\n";
 }
 
@@ -822,6 +825,15 @@ int execute_command(nexus::Database& db, const std::vector<std::string>& args) {
         std::cout << result.dump() << '\n';
         return 0;
     }
+    if (cmd == "backup" && args.size() >= 2) {
+        auto b_res = nexus::create_database_backup(db, args[1]);
+        if (!b_res.ok()) {
+            std::cerr << b_res.error().format() << '\n';
+            return 1;
+        }
+        std::cout << b_res.value().to_json().dump(2) << '\n';
+        return 0;
+    }
 
     std::cerr << "Unknown or incomplete command '" << cmd << "'. Run 'help' for usage.\n";
     return 1;
@@ -912,6 +924,26 @@ int main(int argc, char** argv) {
             std::cerr << cl.error().format() << '\n';
             return 1;
         }
+        return 0;
+    }
+
+    if (cmd_args[0] == "restore") {
+        if (cmd_args.size() < 2) {
+            std::cerr << "Usage: nexus_db --db <target_dir> restore <backup_dir> [--overwrite]\n";
+            return 1;
+        }
+        bool overwrite = false;
+        for (std::size_t i = 2; i < cmd_args.size(); ++i) {
+            if (cmd_args[i] == "--overwrite") {
+                overwrite = true;
+            }
+        }
+        auto r_res = nexus::restore_database_backup(cmd_args[1], db_dir, overwrite);
+        if (!r_res.ok()) {
+            std::cerr << r_res.error().format() << '\n';
+            return 1;
+        }
+        std::cout << r_res.value().to_json().dump(2) << '\n';
         return 0;
     }
 

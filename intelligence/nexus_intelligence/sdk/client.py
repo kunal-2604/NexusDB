@@ -187,6 +187,101 @@ class CollectionHandle:
         res = self._client._request("GET", f"{self._base()}/schema/drift")
         return list(res.get("drift_events", []))
 
+    def semantic_index(
+        self,
+        *,
+        text_fields: list[str] | None = None,
+        provider: str = "local",
+        model_id: str | None = None,
+        model_version: str = "v1",
+        dimension: int = 128,
+        base_url: str | None = None,
+    ) -> dict[str, Any]:
+        """Build or incrementally update semantic vector index for this collection."""
+        payload: dict[str, Any] = {
+            "database": self._db,
+            "collection": self._col,
+            "provider": provider,
+            "model_version": model_version,
+            "dimension": dimension,
+        }
+        if text_fields is not None:
+            payload["text_fields"] = text_fields
+        if model_id is not None:
+            payload["model_id"] = model_id
+        if base_url is not None:
+            payload["base_url"] = base_url
+        return self._client._request("POST", "/v1/semantic/index", json_body=payload)
+
+    def semantic_reindex(
+        self,
+        *,
+        text_fields: list[str] | None = None,
+        provider: str = "local",
+        model_id: str | None = None,
+        model_version: str = "v2",
+        dimension: int = 128,
+        base_url: str | None = None,
+    ) -> dict[str, Any]:
+        """Rebuild semantic vectors cleanly under a new embedding model or dimension."""
+        payload: dict[str, Any] = {
+            "database": self._db,
+            "collection": self._col,
+            "provider": provider,
+            "model_version": model_version,
+            "dimension": dimension,
+        }
+        if text_fields is not None:
+            payload["text_fields"] = text_fields
+        if model_id is not None:
+            payload["model_id"] = model_id
+        if base_url is not None:
+            payload["base_url"] = base_url
+        return self._client._request("POST", "/v1/semantic/reindex", json_body=payload)
+
+    def semantic_search(
+        self,
+        query: str,
+        *,
+        top_k: int = 5,
+        filter: dict[str, Any] | None = None,  # noqa: A002
+        refresh_stale: bool = True,
+        provider: str = "local",
+        model_id: str | None = None,
+        model_version: str = "v1",
+        dimension: int = 128,
+    ) -> dict[str, Any]:
+        """Execute hybrid semantic search backed by authoritative DB document fetch."""
+        payload: dict[str, Any] = {
+            "database": self._db,
+            "collection": self._col,
+            "query": query,
+            "top_k": top_k,
+            "refresh_stale": refresh_stale,
+            "provider": provider,
+            "model_version": model_version,
+            "dimension": dimension,
+        }
+        if filter is not None:
+            payload["filter"] = filter
+        if model_id is not None:
+            payload["model_id"] = model_id
+        return self._client._request("POST", "/v1/semantic/search", json_body=payload)
+
+    def semantic_status(self) -> dict[str, Any]:
+        """Return semantic index metadata for this collection."""
+        qs = urllib.parse.urlencode({"database": self._db, "collection": self._col})
+        return self._client._request("GET", f"/v1/semantic/status?{qs}")
+
+    def recommend_indexes(
+        self, *, sample_queries: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        """Fetch recommendation-only index advice for this collection."""
+        payload: dict[str, Any] = {"database": self._db, "collection": self._col}
+        if sample_queries is not None:
+            payload["sample_queries"] = sample_queries
+        return self._client._request("POST", "/v1/recommendations/indexes", json_body=payload)
+
 
 class DatabaseHandle:
     """Handle for managing collections and checkpoints within one database."""
@@ -224,6 +319,17 @@ class DatabaseHandle:
     def checkpoint(self) -> dict[str, Any]:
         """Trigger a WAL checkpoint on this database (admin)."""
         return self._client._request("POST", f"{self._base()}/checkpoint", json_body={})
+
+    def metrics(self) -> dict[str, Any]:
+        """Fetch real storage, WAL, recovery, and collection metrics."""
+        return self._client._request("GET", f"{self._base()}/metrics")
+
+    def backup(self, *, name: str | None = None) -> dict[str, Any]:
+        """Create a verified SHA-256 backup snapshot on the server (admin)."""
+        payload: dict[str, Any] = {}
+        if name is not None:
+            payload["name"] = name
+        return self._client._request("POST", f"{self._base()}/backup", json_body=payload)
 
 
 class NexusClient:
@@ -306,6 +412,10 @@ class NexusClient:
         """Query server health status."""
         return self._request("GET", "/v1/health")
 
+    def auth_me(self) -> dict[str, Any]:
+        """Inspect authenticated principal identity and RBAC role."""
+        return self._request("GET", "/v1/auth/me")
+
     def openapi(self) -> dict[str, Any]:
         """Fetch server OpenAPI v3 specification."""
         return self._request("GET", "/v1/openapi.json")
@@ -364,6 +474,57 @@ class NexusClient:
         """List ingestion jobs recorded on the API gateway."""
         res = self._request("GET", "/v1/ingestion/jobs")
         return list(res.get("jobs", []))
+
+    def preview_ingestion(
+        self,
+        database: str,
+        collection: str,
+        *,
+        content: str | None = None,
+        source_format: str = "jsonl",
+        documents: list[dict[str, Any]] | None = None,
+        limit: int = 25,
+    ) -> dict[str, Any]:
+        """Dry-run normalize and preview schema fit for ingestion data without writing."""
+        payload: dict[str, Any] = {
+            "database": database,
+            "collection": collection,
+            "format": source_format,
+            "limit": limit,
+        }
+        if content is not None:
+            payload["content"] = content
+        if documents is not None:
+            payload["documents"] = documents
+        return self._request("POST", "/v1/ingestion/preview", json_body=payload)
+
+    def agent_run(
+        self,
+        database: str,
+        goal: str,
+        *,
+        collection: str | None = None,
+        allowed_tools: list[str] | None = None,
+        approved_actions: list[dict[str, Any]] | None = None,
+        max_steps: int = 6,
+        max_seconds: float = 25.0,
+        max_tokens: int = 8000,
+    ) -> dict[str, Any]:
+        """Execute a bounded controlled agent workflow against `/v1/agent/run`."""
+        payload: dict[str, Any] = {
+            "database": database,
+            "goal": goal,
+            "max_steps": max_steps,
+            "max_seconds": max_seconds,
+            "max_tokens": max_tokens,
+        }
+        if collection is not None:
+            payload["collection"] = collection
+        if allowed_tools is not None:
+            payload["allowed_tools"] = allowed_tools
+        if approved_actions is not None:
+            payload["approved_actions"] = approved_actions
+        return self._request("POST", "/v1/agent/run", json_body=payload)
 
     def ai_query(
         self,

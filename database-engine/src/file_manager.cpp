@@ -8,6 +8,7 @@
 
 #if defined(_WIN32)
 #include <io.h>
+#include <share.h>
 #else
 #include <unistd.h>
 #endif
@@ -35,10 +36,7 @@ std::int64_t tell_64(std::FILE* file) noexcept {
 std::FILE* open_binary_file(const std::filesystem::path& path, const char* mode) noexcept {
 #if defined(_WIN32)
     const wchar_t* wmode = (std::strcmp(mode, "wb+") == 0) ? L"wb+" : L"rb+";
-    std::FILE* fp = nullptr;
-    if (_wfopen_s(&fp, path.c_str(), wmode) != 0) {
-        return nullptr;
-    }
+    std::FILE* fp = _wfsopen(path.c_str(), wmode, _SH_DENYWR);
     return fp;
 #else
     return std::fopen(path.c_str(), mode);

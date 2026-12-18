@@ -10,6 +10,7 @@
 
 #if defined(_WIN32)
 #include <io.h>
+#include <share.h>
 #else
 #include <unistd.h>
 #endif
@@ -41,10 +42,7 @@ std::FILE* open_wal_binary(const std::filesystem::path& path, const char* mode) 
     } else if (mode[0] == 'a') {
         wmode = L"ab+";
     }
-    std::FILE* fp = nullptr;
-    if (_wfopen_s(&fp, path.c_str(), wmode) != 0) {
-        return nullptr;
-    }
+    std::FILE* fp = _wfsopen(path.c_str(), wmode, _SH_DENYWR);
     return fp;
 #else
     return std::fopen(path.c_str(), mode);

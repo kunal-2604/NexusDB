@@ -1,69 +1,93 @@
 # NexusDB
 
-NexusDB is a single-node, document-oriented NoSQL database built from scratch in **C++20**, featuring a slotted-page disk storage engine, buffer pool, primary & secondary indexes (hash and B+ tree), a JSON query language with rule-based planning and `EXPLAIN`, and a companion Python intelligence package.
+A single-node, disk-backed document NoSQL database written in **C++20**, bundled with **NexusDB Studio** (React + TypeScript), a unified `nexus` developer CLI, hybrid semantic vector search, and optional Groq natural-language queries.
 
-## Repository Layout
+---
 
-```text
-NexusDB/
-├── CMakeLists.txt             # Root C++20 build configuration
-├── cmake/                     # CMake toolchain helpers
-├── database-engine/           # C++20 storage, index, query engine, and CLI
-│   ├── CMakeLists.txt
-│   ├── include/nexus/         # Public engine headers
-│   └── src/                   # Engine implementation & nexus_db CLI/REPL
-├── intelligence/              # Python 3.11+ intelligence package
-│   ├── pyproject.toml
-│   ├── requirements-dev.txt
-│   └── nexus_intelligence/
-└── scripts/                   # Build helper scripts (Windows & Linux)
-```
+## Install with Windows Setup (`NexusDB-Setup.exe`)
 
-## Prerequisites
+### Option A — Download Prebuilt Installer (GitHub Releases)
+1. Download **`NexusDB-Setup.exe`** from the latest **Releases** page on GitHub (requires Python `3.11+` installed on the machine for Studio/CLI helpers).
+2. Double-click **`NexusDB-Setup.exe`** to open the Setup Wizard and choose an install mode:
+   - **Studio + CLI (Recommended):** Installs **NexusDB Studio** (Desktop & Start Menu app) and registers `nexus`, `nexus_db`, and `nexus_server` on your User `PATH`.
+   - **Studio Only:** Installs the **NexusDB Studio** Desktop & Start Menu app without modifying your terminal `PATH`.
+3. Click **Install NexusDB**.
+4. Open **NexusDB Studio** from your Desktop/Start Menu and click **`Connect`** to start the database engine and gateway in one click.
 
-- **C++20 compiler** (MSVC 19.29+ / VS 2019 16.11+, GCC 11+, or Clang 14+)
-- **CMake >= 3.20** and Ninja (or Make / MSBuild)
-- **Python >= 3.11** (for `nexus_intelligence`)
+*(Headless / scripted `.exe` install: `NexusDB-Setup.exe -Silent -Mode Full` or `-Mode StudioOnly`.)*
 
-## Building
+### Option B — Build & Run the Installer from This Repository
 
-### Windows (PowerShell)
+#### Windows
+Build the standalone `NexusDB-Setup.exe` (output to `build\NexusDB-Setup.exe`):
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1
+.\build\NexusDB-Setup.exe
+```
+Or install directly from source without building a bundle:
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Mode Full         # Studio + CLI
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Mode StudioOnly   # Studio Only
 ```
 
-### Linux / macOS
+#### Linux / macOS
 ```bash
 ./scripts/build.sh
+(cd dashboard && npm install && npm run build)
+./scripts/install.sh --mode full          # or --mode studio-only
 ```
 
-Or manually with CMake:
-```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
-cmake --build build -j
-```
+---
 
-## Running `nexus_db`
+## Using `nexus` CLI & Studio
 
-### Interactive Shell (REPL)
+After installing (`Studio + CLI`):
 ```powershell
-.\build\database-engine\nexus_db.exe --db .\data\mydb repl myapp
+nexus studio       # Launch NexusDB Studio UI
+nexus start        # Start Storage Engine (:8080) and Gateway (:8000)
+nexus status       # Show running status, ports, and Groq key state
+nexus connect      # Print Python SDK, FastAPI, Node.js, and cURL examples
+nexus db           # Open interactive nexus_db REPL shell
+nexus stop         # Gracefully stop background services
 ```
 
-Example commands inside the `nexus> ` prompt:
-```text
-create-collection users
-create-index users idx_city address.city hash
-create-index users idx_age age btree
-insert users {"_id":"u1","name":"Asha","age":28,"address":{"city":"Pune"}}
-insert users {"_id":"u2","name":"Rohan","age":35,"address":{"city":"Mumbai"}}
-query {"collection":"users","filter":{"address.city":"Pune","age":{"$gte":20}},"projection":{"name":1,"age":1},"sort":{"age":-1}}
-explain {"collection":"users","filter":{"age":{"$gte":20,"$lte":40}}}
-check-consistency users
-exit
+### Enabling Natural Language AI (`GROQ_API_KEY`)
+Semantic Search (`LocalHashEmbeddingProvider`) works 100% offline with zero external keys.  
+For Natural Language AI (`Ask AI`) and `Agent` workflows using Groq free open-source models (`openai/gpt-oss-20b`, `qwen/qwen3.8-27b`):
+- Open **Settings** in NexusDB Studio and save your **`GROQ_API_KEY`**, or set `GROQ_API_KEY=...` inside `%USERPROFILE%\.nexusdb\.env` (or `intelligence\.env`).
+- Ensure your machine/network allows outbound DNS/HTTPS to `api.groq.com`.
+
+---
+
+## Backend Integration Example (Python SDK)
+
+```python
+from nexus_intelligence.sdk import NexusClient
+
+with NexusClient("http://127.0.0.1:8000") as client:
+    db = client.create_database("app_prod") if "app_prod" not in client.list_databases() else client.database("app_prod")
+    orders = db.create_collection("orders") if "orders" not in db.list_collections() else db.collection("orders")
+
+    orders.create_index("idx_customer", "customer_id", index_type="hash")
+    orders.insert({"customer_id": "cust_42", "status": "paid", "total_cents": 19900})
+
+    paid = orders.find({"customer_id": "cust_42"}, limit=20)
+    orders.semantic_index(text_fields=["status"])
 ```
 
-### One-Shot CLI
+---
+
+## Backup, Restore & Architecture Highlights
+
 ```powershell
-.\build\database-engine\nexus_db.exe --help
+# Online backup via HTTP API (admin)
+POST /v1/databases/{db}/backup
+
+# Offline CLI backup & SHA-256 verified restore
+nexus db --db .\my_db backup .\backups\snap_01
+nexus db --db .\restored_db restore .\backups\snap_01
 ```
+
+- **Storage Format:** `4 KiB` CRC-32 slotted pages (`kStorageFormatVersion = 1`), LRU buffer pool, Hash & B+Tree secondary indexes, ARIES-style WAL (`wal/nexus.wal`).
+- **Security:** SHA-256 hashed API keys with constant-time compare, `reader`/`writer`/`admin` RBAC, read-only validated AI queries, and human-approval gates for agent writes.
+- **Reproducible Benchmarks:** `python benchmarks/run_benchmarks.py --out-dir .\bench_out`

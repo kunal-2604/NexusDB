@@ -36,6 +36,7 @@ target_compile_definitions(
 )
 
 add_library(nexus_engine_core STATIC
+    src/backup.cpp
     src/bplus_tree_index.cpp
     src/buffer_pool.cpp
     src/catalog_manager.cpp
@@ -91,3 +92,15 @@ add_executable(nexus_server
 )
 
 target_link_libraries(nexus_server PRIVATE nexus_engine_core)
+
+add_executable(nexus_bench
+    src/bench_main.cpp
+)
+
+target_link_libraries(nexus_bench PRIVATE nexus_engine_core)
+
+add_executable(nexus_setup_stub
+    src/setup_stub.cpp
+)
+
+target_link_libraries(nexus_setup_stub PRIVATE nexus_compiler_options)

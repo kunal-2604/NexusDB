@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import socket
+import ssl
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -63,7 +67,12 @@ def load_dotenv_into_env(*, search_paths: tuple[Path, ...] | None = None) -> Non
     if search_paths is None:
         pkg_root = Path(__file__).resolve().parents[2]  # intelligence/
         repo_root = pkg_root.parent
-        search_paths = (pkg_root / ".env", repo_root / ".env", Path.cwd() / ".env")
+        search_paths = (
+            pkg_root / ".env",
+            repo_root / ".env",
+            Path.home() / ".nexusdb" / ".env",
+            Path.cwd() / ".env",
+        )
 
     for env_path in search_paths:
         if not env_path.is_file():
@@ -85,6 +94,42 @@ def load_dotenv_into_env(*, search_paths: tuple[Path, ...] | None = None) -> Non
                 val = val[1:-1]
             if key and val and not os.environ.get(key):
                 os.environ[key] = val
+
+
+def _post_json_ipv4_fallback(
+    url: str,
+    body: bytes,
+    headers: dict[str, str],
+    timeout_seconds: float,
+) -> dict[str, Any]:
+    """Retry HTTPS POST forcing IPv4 resolution when OS dual-stack DNS fails."""
+    parsed_url = urllib.parse.urlsplit(url)
+    host = parsed_url.hostname or ""
+    port = parsed_url.port or 443
+    path = parsed_url.path or "/"
+    if parsed_url.query:
+        path = f"{path}?{parsed_url.query}"
+
+    infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    if not infos:
+        raise OSError(f"No IPv4 address resolved for {host}")
+    ipv4_addr = str(infos[0][4][0])
+
+    ctx = ssl.create_default_context()
+    conn = http.client.HTTPSConnection(ipv4_addr, port=port, timeout=timeout_seconds, context=ctx)
+    try:
+        # Preserve original SNI & Host header by wrapping socket with hostname match cleanly.
+        sock = socket.create_connection((ipv4_addr, port), timeout=timeout_seconds)
+        conn.sock = ctx.wrap_socket(sock, server_hostname=host)
+        req_headers = {"Host": host, **headers}
+        conn.request("POST", path, body=body, headers=req_headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        if resp.status >= 400:
+            raise ProviderError(f"Groq provider HTTP {resp.status}: {raw[:300] or resp.reason}")
+        return dict(json.loads(raw))
+    finally:
+        conn.close()
 
 
 def _post_json(
@@ -111,6 +156,19 @@ def _post_json(
             err_detail = ""
         raise ProviderError(f"Groq provider HTTP {exc.code}: {err_detail or exc.reason}") from exc
     except urllib.error.URLError as exc:
+        if isinstance(exc.reason, socket.gaierror) or "getaddrinfo failed" in str(exc.reason):
+            try:
+                parsed = _post_json_ipv4_fallback(url, body, merged_headers, timeout_seconds)
+                return parsed, (time.perf_counter() - t0) * 1000.0
+            except ProviderError:
+                raise
+            except Exception:
+                host = urllib.parse.urlsplit(url).hostname or "api.groq.com"
+                raise ProviderError(
+                    f"Cannot resolve '{host}' ({exc.reason}). "
+                    "Check internet/DNS connectivity and ensure the gateway is not running "
+                    "inside an offline sandbox."
+                ) from exc
         raise ProviderError(f"Groq provider request failed: {exc.reason}") from exc
     except Exception as exc:
         raise ProviderError(f"Groq provider communication error: {exc}") from exc

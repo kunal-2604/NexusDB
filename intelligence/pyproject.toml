@@ -9,6 +9,9 @@ description = "NexusDB Python intelligence service"
 requires-python = ">=3.11"
 dependencies = []
 
+[project.scripts]
+nexus = "nexus_intelligence.cli:main"
+
 [project.optional-dependencies]
 dev = [
     "ruff==0.9.9",
